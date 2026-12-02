@@ -818,7 +818,7 @@ class MessageSender:
             success, result = self.reply_card(card_json, message_id, reply_in_thread)
             if success:
                 return True, result
-            logger.warning("[feishu-api] Card reply failed (%s), fallback to send by %s", result, receive_id_type)
+            logger.warning("[feishu-api] Card reply failed (%s), fallback to send by %s", result, receive_id_type or 'auto')
         return self.send_card(card_json, receive_id, receive_id_type)
 
     def reply_or_send_text(
@@ -834,7 +834,7 @@ class MessageSender:
             success, result = self.reply_text(text, message_id, reply_in_thread)
             if success:
                 return True, result
-            logger.warning("[feishu-api] Text reply failed (%s), fallback to send by %s", result, receive_id_type)
+            logger.warning("[feishu-api] Text reply failed (%s), fallback to send by %s", result, receive_id_type or 'auto')
         return self.send_text(text, receive_id, receive_id_type)
 
     def reply_or_send_post(
@@ -850,7 +850,7 @@ class MessageSender:
             success, result = self.reply_post(content, message_id, reply_in_thread)
             if success:
                 return True, result
-            logger.warning("[feishu-api] Post reply failed (%s), fallback to send by %s", result, receive_id_type)
+            logger.warning("[feishu-api] Post reply failed (%s), fallback to send by %s", result, receive_id_type or 'auto')
         return self.send_post(content, receive_id, receive_id_type)
 
     def add_reaction(
@@ -1082,7 +1082,7 @@ class MessageSender:
             if not add_ok:
                 logger.warning("[feishu-api] Failed to add owner, dissolving group: %s", chat_id)
                 self.dissolve_group_chat(chat_id)
-                return False, "Failed to add owner to group: %s" % add_err
+                return False, f"Failed to add owner to group: {add_err}"
 
             # 设置 owner 为群管理员（失败不回滚，管理员权限非核心功能）
             mgr_ok, mgr_err = self.add_chat_managers(chat_id, [owner_id])

@@ -12,7 +12,8 @@
 #   2. 初始化 JSON 解析器
 #   3. 从 stdin 读取 JSON 数据
 #   4. 解析事件类型
-#   5. 分发到对应处理脚本
+#   5. 会话归属过滤（非本服务发起：权限请求回退终端，其余跳过）
+#   6. 分发到对应处理脚本
 #
 # 注意: stdin 只能读取一次，读取后保存到 $INPUT 变量
 #       子脚本通过 $INPUT 变量获取数据，不再从 stdin 读取
@@ -54,12 +55,12 @@ log_input "$INPUT"
 # =============================================================================
 
 # 使用 json_get 解析事件类型（自动降级，不强依赖 jq）
-HOOK_EVENT=$(json_get "$INPUT" "hook_event_name")
+HOOK_EVENT=$(json_get "$INPUT" "hook_event_name") || HOOK_EVENT=''
 HOOK_EVENT="${HOOK_EVENT:-unknown}"
 
 # Hook 由 CLI 直接启动，进程环境中没有 AGENT_TYPE。
 # 从 transcript 路径推断 agent 类型；无法识别时回退到 DEFAULT_AGENT 配置。
-TRANSCRIPT_PATH_FOR_AGENT=$(json_get "$INPUT" "transcript_path")
+TRANSCRIPT_PATH_FOR_AGENT=$(json_get "$INPUT" "transcript_path") || TRANSCRIPT_PATH_FOR_AGENT=''
 case "$TRANSCRIPT_PATH_FOR_AGENT" in
     */.codex/sessions/*)
         AGENT_TYPE="codex"
@@ -74,6 +75,23 @@ esac
 export AGENT_TYPE
 
 log "Hook router received event: $HOOK_EVENT, agent: $AGENT_TYPE"
+
+# =============================================================================
+# 会话归属过滤（多服务并存防串台）
+# =============================================================================
+# 服务发起会话时经 launch_agent 注入 CODE_ANYWHERE_SERVER_ID（= 发起
+# 服务的部署根，与本地 PROJECT_ROOT 同形态）。标记存在且 ≠ 本地项目根
+# → 会话属于另一个服务实例（目录拷贝后物理路径天然不同）：
+# PermissionRequest 回退终端交互（exit 1，对齐下方 disabled 分支），
+# 其余事件静默跳过；无标记（手动终端会话等）保持原有行为不拦截。
+# 置于会话元数据上报之前：他人会话不写入本服务 session 记录
+if [ -n "$CODE_ANYWHERE_SERVER_ID" ] && [ "$CODE_ANYWHERE_SERVER_ID" != "$PROJECT_ROOT" ]; then
+    log_debug "skip: session belongs to another server instance ($CODE_ANYWHERE_SERVER_ID)"
+    if [ "$HOOK_EVENT" = "PermissionRequest" ]; then
+        exit 1
+    fi
+    exit 0
+fi
 
 # =============================================================================
 # per-prompt 回复基准 message_id
@@ -98,27 +116,36 @@ log "Sender user_id: ${SENDER_USER_ID:-<none>}"
 # =============================================================================
 # 会话元数据上报
 # =============================================================================
-# hook 继承了用户 shell 实际生效的 env，路由前抓一次白名单 env 供续聊注入；
-# 同时把 stdin 中的 transcript_path 一并上报，落入 session 记录供事后提取答复
+# hook 继承了用户 shell 实际生效的 env，路由前上报一次白名单快照（续聊注入）
+# 与 transcript_path（事后提取答复），连同 cwd/agent_type（供建档）写入 session 记录
 if [ "${MCP_MODE:-}" != "1" ]; then
     # 仅非 MCP 模式：MCP 下 env 来自 server 进程而非用户 shell，捕获无意义；
-    # 且 MCP 构造的 hook 事件不含 transcript_path（permission_mcp.py），上报必为空
-    _session_id=$(json_get "$INPUT" "session_id")
+    # 且 MCP 构造的 hook 事件不含 transcript_path（claude_permission_mcp.py），上报必为空
+    _session_id=$(json_get "$INPUT" "session_id") || _session_id=''
     if [ -n "$_session_id" ] && [ "$_session_id" != "null" ]; then
-        report_session_meta "$_session_id" "$TRANSCRIPT_PATH_FOR_AGENT" >/dev/null 2>&1 &  # 后台执行，不阻塞 hook 主流程
+        _project_dir=$(json_get "$INPUT" "cwd") || _project_dir=''
+        report_session_meta "$_session_id" "$_project_dir" "$AGENT_TYPE" "$TRANSCRIPT_PATH_FOR_AGENT" >/dev/null 2>&1 &  # 后台执行，不阻塞 hook 主流程
     fi
-    unset _session_id
+    unset _session_id _project_dir
 fi
 
 # =============================================================================
 # 路由分发
 # =============================================================================
 
+# 读取失败或缺少对应开关时默认开启。
+_hook_disabled() {
+    local config enabled
+    config=$(get_notify_config)
+    enabled=$(json_get "$config" "hook_${1}_enabled") || enabled=true
+    [ "$enabled" = "false" ]
+}
+
 # 根据事件类型分发到对应处理脚本
 # 子脚本通过 $INPUT 变量获取输入数据（不再从 stdin 读取）
 case "$HOOK_EVENT" in
     UserPromptSubmit)
-        if [ "$(get_config "HOOK_USER_PROMPT_ENABLED" "true")" = "false" ]; then
+        if _hook_disabled prompt; then
             log "UserPromptSubmit hook disabled, skipping"
             exit 0
         fi
@@ -126,7 +153,7 @@ case "$HOOK_EVENT" in
         source "$SRC_DIR/hooks/user_prompt.sh"
         ;;
     PermissionRequest)
-        if [ "$(get_config "HOOK_PERMISSION_ENABLED" "true")" = "false" ]; then
+        if _hook_disabled permission; then
             log "PermissionRequest hook disabled, falling back to terminal"
             exit 1
         fi
@@ -134,7 +161,7 @@ case "$HOOK_EVENT" in
         source "$SRC_DIR/hooks/permission.sh"
         ;;
     Stop)
-        if [ "$(get_config "HOOK_STOP_ENABLED" "true")" = "false" ]; then
+        if _hook_disabled stop; then
             log "Stop hook disabled, skipping"
             exit 0
         fi

@@ -5,7 +5,8 @@
 
 设计约束：
 - IMEvent 携带路由所需的全量键（message_id / chat_id / parent_id / sender 等），
-  消息事件与卡片回调共用同一结构——卡片分支的专属字段仅在该 kind 下有意义
+  消息事件与卡片回调共用同一结构——`action_value` / `form_value` 等决策字段
+  在 CARD_ACTION（卡片回传）与 DECISION（文本决策指令 y/n/a/s）下有意义
 - raw 是原始事件的引用（非拷贝），语义只读：供日志脱敏与平台特定分支（如飞书
   卡片回写）使用，但不得从中重新提取路由键（绕过本抽象），也不得写入以传递
   处理状态（隐式通道读写方分散、难追踪）——跨函数状态走显式参数或具名字段
@@ -21,6 +22,8 @@ class IMEventKind(object):
     MESSAGE = 'message'
     # 卡片交互（按钮点击 / 表单提交）
     CARD_ACTION = 'card_action'
+    # 文本决策命令（无按钮平台的文本关键词/编号答案，如微信引用回复 y/n 或问卷编号）
+    DECISION = 'decision'
     # 平台连接验证（如飞书 URL 验证），由 adapter 内部处理，通常不进入业务层
     VERIFICATION = 'verification'
 
@@ -33,6 +36,15 @@ class IMEvent(object):
 
     卡片回调（kind=CARD_ACTION）字段：action_value / action_name / form_value /
     card_message_id / operator_open_id / operator_user_id
+
+    文本决策指令（kind=DECISION，无按钮平台如微信）：复用 MESSAGE 的消息字段，
+    text 为命令原文；平台解析出的动作与目标经 action_value 携带（action 与
+    request_id，D2——与卡片回调殊途同归，决策语义单点定义）；语义判定依赖
+    路由结果的 request_id / match_status（如 permission 锚点下的 y 才是批准）
+
+    路由结果字段（session_id / project_dir / request_id / match_status /
+    owner_id）：由 adapter 在 parse_event 内解析引用锚点后填充，业务层只读；
+    飞书不做引用匹配，这些字段保持默认空值（零行为变化）
 
     所有字段均有安全默认值（空串/空 dict/False），未携带的键取默认值而非 KeyError。
     """
@@ -56,7 +68,7 @@ class IMEvent(object):
         self.text: str = ''                     # 解析后的纯文本（@占位符已替换）
         self.is_at_bot: bool = False            # 是否 @ 本服务 bot
 
-        # --- 卡片回调 ---
+        # --- 卡片回调 / 文本决策指令（DECISION 用 action_value 携带 action 与 request_id）---
         self.action_value: Dict[str, Any] = {}  # 按钮/表单携带的业务数据
         self.action_name: str = ''              # 触发组件名（区分按钮/表单提交）
         self.form_value: Dict[str, Any] = {}    # 表单字段值
@@ -64,6 +76,20 @@ class IMEvent(object):
         self.operator_open_id: str = ''         # 操作者平台内标识
         self.operator_user_id: str = ''         # 操作者登录标识
         self.operator_id_values: List[str] = [] # 操作者全部标识值
+
+        # --- 路由结果（D4c：adapter 解析引用锚点后填充，业务层只读）---
+        self.session_id: str = ''               # 被引用消息锚定的会话 ID
+        self.project_dir: str = ''              # 锚定的项目工作目录
+        self.request_id: str = ''               # 锚定的权限请求/问卷 ID
+        self.match_status: str = ''             # 路由命中状态（ok=命中锚点；
+                                                # none=有引用未命中/无引用——由
+                                                # adapter 置位，业务层按值分流）
+        self.anchor_type: str = ''              # 锚定的通知类型（permission/
+                                                # ask_question/...，D1：同文本
+                                                # 在不同锚点下语义不同，业务层
+                                                # 据此分流答案解析与续聊）
+        self.owner_id: str = ''                 # 事件归属 owner（取轮询客户端
+                                                # 归属而非报文声明）
 
     def __repr__(self) -> str:
         preview = self.text[:30] if self.text else ''

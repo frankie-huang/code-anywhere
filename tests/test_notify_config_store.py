@@ -3,11 +3,13 @@
 测试运行时通知配置的 set/get/clear 操作及字段隔离性。
 """
 
+import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src', 'server'))
@@ -25,10 +27,28 @@ class TestNotifyConfigStore(unittest.TestCase):
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def test_empty_config(self):
-        """初始状态不含用户配置字段（迁移写入的 permission_delay 除外）"""
+        """初始状态没有显式设置 @ 对象或时段"""
         config = self.store.get_config()
         self.assertNotIn('at_user', config)
         self.assertNotIn('at_time_range', config)
+
+    def test_hook_migration_and_restart(self):
+        with open(self.store.file_path, 'w') as stream:
+            json.dump({'permission_delay': 12, 'hook_stop_enabled': False}, stream)
+        legacy = {'HOOK_USER_PROMPT_ENABLED': 'false', 'HOOK_STOP_ENABLED': 'true'}
+        with mock.patch('config.get_config', side_effect=legacy.get):
+            store = NotifyConfigStore(self._tmpdir)
+            config = store.get_config()
+            self.assertIs(config['hook_prompt_enabled'], False)
+            self.assertIs(config['hook_permission_enabled'], True)
+            self.assertIs(config['hook_stop_enabled'], False)
+            self.assertTrue(store.set_hook_switch('prompt', True))
+            self.assertFalse(store.set_hook_switch('other', True))
+            self.assertFalse(store.set_hook_switch('prompt', 'false'))
+            restarted = NotifyConfigStore(self._tmpdir).get_config()
+            self.assertIs(restarted['hook_prompt_enabled'], True)
+            self.assertIs(restarted['hook_stop_enabled'], False)
+            self.assertEqual(restarted['permission_delay'], 12)
 
     def test_set_at_user(self):
         """设置 at_user 并读取"""

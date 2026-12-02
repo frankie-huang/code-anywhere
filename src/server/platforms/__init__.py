@@ -20,8 +20,11 @@ def _create_adapter(platform_name: str) -> IMAdapter:
     if platform_name == 'feishu':
         from .feishu_adapter import FeishuAdapter
         return FeishuAdapter()
+    if platform_name == 'wechat':
+        from .wechat_adapter import WeChatAdapter
+        return WeChatAdapter()
     raise ValueError(
-        "Unknown IM platform: %s (expected: feishu). Check IM_PLATFORM in .env" % platform_name
+        f"Unknown IM platform: {platform_name} (expected: feishu|wechat). Check IM_PLATFORM in .env"
     )
 
 
@@ -32,8 +35,9 @@ def get_im_adapter() -> IMAdapter:
     """
     global _adapter
     if _adapter is None:
-        from config import get_config
-        platform = get_config('IM_PLATFORM', 'feishu') or 'feishu'
+        # 与 config 的冲突检测同源（config.IM_PLATFORM），避免两处读键漂移
+        from config import IM_PLATFORM
+        platform = IM_PLATFORM or 'feishu'
         _adapter = _create_adapter(platform)
     return _adapter
 

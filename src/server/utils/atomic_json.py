@@ -48,18 +48,21 @@ def atomic_load_json(file_path: str, default: Optional[Dict[str, Any]] = None,
     except json.JSONDecodeError:
         logger.warning("[%s] Invalid JSON in %s, starting fresh", tag, file_path)
         return default
+    # 注意：编码类异常（UnicodeError 族）不在此容错——静默返回空 dict
+    # 会让 store 的写路径整文件覆盖原数据，宁可上抛；IO 类
+    # （IOError/OSError）照旧容错返回 default
     except (IOError, OSError) as e:
         logger.error("[%s] Failed to load %s: %s", tag, file_path, e)
         return default
 
 
-def atomic_write_json(file_path: str, data: Dict[str, Any],
-                      data_dir: str, tag: str = 'json') -> bool:
-    """原子写入 JSON dict 到文件（先写临时文件再 os.replace）
+def atomic_write_text(file_path: str, text: str,
+                      data_dir: str, tag: str = 'atomic') -> bool:
+    """原子写文本（先写临时文件再 os.replace）
 
     Args:
         file_path: 目标文件路径
-        data: 要写入的数据字典
+        text: 要写入的文本
         data_dir: 临时文件所在目录（须与 file_path 同一文件系统以保证 rename 原子）
         tag: 日志前缀标识
 
@@ -71,7 +74,7 @@ def atomic_write_json(file_path: str, data: Dict[str, Any],
         os.makedirs(data_dir, exist_ok=True)
         tmp_fd, tmp_path = tempfile.mkstemp(dir=data_dir, suffix='.tmp')
         with os.fdopen(tmp_fd, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write(text)
         os.replace(tmp_path, file_path)
         return True
     except (IOError, OSError) as e:
@@ -82,3 +85,11 @@ def atomic_write_json(file_path: str, data: Dict[str, Any],
             except OSError:
                 pass
         return False
+
+
+def atomic_write_json(file_path: str, data: Dict[str, Any],
+                      data_dir: str, tag: str = 'json') -> bool:
+    """原子写入 JSON dict 到文件（序列化后走 atomic_write_text）"""
+    return atomic_write_text(
+        file_path, json.dumps(data, ensure_ascii=False, indent=2),
+        data_dir, tag=tag)

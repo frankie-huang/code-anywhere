@@ -329,7 +329,7 @@ render_card_template() {
     # 确定模板目录
     local template_dir="$(get_config "FEISHU_TEMPLATE_PATH" "$DEFAULT_TEMPLATE_DIR")"
 
-    # 确定模板文件
+    # 确定模板文件（档位目录级联在 case 解析后统一处理）
     local template_file
     case "$card_type" in
         "permission")
@@ -358,6 +358,17 @@ render_card_template() {
             return 1
             ;;
     esac
+
+    # 档位目录级联：{模板目录}/{档位}/{同名文件} 存在则用档位版，否则
+    # 回退默认——档位套件按卡片类型增量覆盖，档位目录未建亦回退
+    local variant variant_file
+    variant=$(get_template_variant)
+    if [ -n "$variant" ]; then
+        variant_file="${template_dir}/${variant}/$(basename "$template_file")"
+        if [ -f "$variant_file" ]; then
+            template_file="$variant_file"
+        fi
+    fi
 
     # 验证模板文件
     if ! validate_template "$template_file"; then
@@ -406,8 +417,15 @@ render_card_template() {
 #   飞书用 <at id=all> 表示 @ 所有人。
 # ----------------------------------------------------------------------------
 _build_at_user_tag() {
+    local sender_id="${1:-}"
+    # 含 @ 非飞书 user_id 形状（CODE_ANYWHERE_SENDER_ID 注入的残留，
+    # 如 wechat 切回后遗留的 xxx@im.wechat），按未提供处理走默认 owner
+    if [[ "$sender_id" == *@* ]]; then
+        log "sender_id 非飞书形状（含 @），忽略并回退 at 配置: ${sender_id:0:16}..."
+        sender_id=""
+    fi
     local target
-    target=$(resolve_at_target "${1:-}" "$(get_config "FEISHU_OWNER_ID" "")")
+    target=$(resolve_at_target "$sender_id" "$(get_config "FEISHU_OWNER_ID" "")")
 
     if [ -z "$target" ]; then
         echo ""
@@ -823,7 +841,7 @@ build_stop_card() {
 # ----------------------------------------------------------------------------
 # _get_bot_open_id - 获取存储的 bot_open_id
 # ----------------------------------------------------------------------------
-# 功能: 从 runtime/auth_token.json 读取机器人的 open_id
+# 功能: 从 runtime/auth_token_<platform>.json 读取机器人的 open_id
 #
 # 输出:
 #   echos 返回: bot_open_id 字符串，不存在则返回空字符串
@@ -832,7 +850,7 @@ build_stop_card() {
 #   用于富文本消息中 at 机器人等场景
 # ----------------------------------------------------------------------------
 _get_bot_open_id() {
-    # AUTH_TOKEN_FILE 由 core.sh 定义，指向 runtime/auth_token.json
+    # AUTH_TOKEN_FILE 由 core.sh 定义，指向 runtime/auth_token_<platform>.json
 
     if [ ! -f "$AUTH_TOKEN_FILE" ]; then
         echo ""
@@ -847,7 +865,7 @@ _get_bot_open_id() {
     fi
 
     local bot_id
-    bot_id=$(json_get "$token_data" "bot_open_id")
+    bot_id=$(json_get "$token_data" "bot_open_id") || bot_id=''
     if [ "$bot_id" = "null" ] || [ -z "$bot_id" ]; then
         echo ""
         return 0
@@ -895,7 +913,7 @@ _ensure_chat() {
     fi
 
     local chat_id
-    chat_id=$(json_get "$response" "chat_id")
+    chat_id=$(json_get "$response" "chat_id") || chat_id=''
     chat_id=$(echo "$chat_id" | sed 's/^"//;s/"$//')
 
     if [ -n "$chat_id" ] && [ "$chat_id" != "null" ] && [ "$chat_id" != "''" ]; then
@@ -997,7 +1015,7 @@ _get_last_message_id() {
     fi
 
     local last_message_id
-    last_message_id=$(json_get "$response" "last_message_id")
+    last_message_id=$(json_get "$response" "last_message_id") || last_message_id=''
     # 移除可能的引号
     last_message_id=$(echo "$last_message_id" | sed 's/^"//;s/"$//')
 
@@ -1050,7 +1068,7 @@ _send_via_webhook() {
         if [ -n "$response" ]; then
             # 尝试提取 JSON 中的 msg 字段
             local msg
-            msg=$(json_get "$response" "msg" 2>/dev/null)
+            msg=$(json_get "$response" "msg" 2>/dev/null) || msg=''
             if [ -n "$msg" ] && [ "$msg" != "null" ]; then
                 echo "飞书返回错误: $msg"
             else
@@ -1065,111 +1083,16 @@ _send_via_webhook() {
 
     # 检查业务 code 字段
     local code
-    code=$(json_get "$response" "code")
+    code=$(json_get "$response" "code") || code=''
     if [ "$code" != "0" ] && [ "$code" != '"0"' ]; then
         log "${log_prefix} failed: code=$code, response=$response"
         # 提取飞书返回的 msg 字段作为错误信息
         local msg
-        msg=$(json_get "$response" "msg")
+        msg=$(json_get "$response" "msg") || msg=''
         if [ -n "$msg" ] && [ "$msg" != "null" ]; then
             echo "飞书返回错误: $msg"
         else
             echo "飞书返回错误码: $code"
-        fi
-        return 1
-    fi
-
-    log "${log_prefix} succeeded"
-    return 0
-}
-
-# ----------------------------------------------------------------------------
-# _send_via_http_endpoint - 通用的 /gw/feishu/send 发送函数
-# ----------------------------------------------------------------------------
-# 功能: 通过指定服务器的 /gw/feishu/send 接口发送消息
-#
-# 参数:
-#   $1 - request_body  请求 JSON 字符串
-#   $2 - target_url    目标服务器 URL（可选，默认使用 CALLBACK_SERVER_URL）
-#   $3 - log_prefix    日志前缀 (可选，默认 "http")
-#
-# 返回:
-#   0 - 发送成功
-#   1 - 发送失败
-#
-# 输出:
-#   失败时输出错误信息到 stdout
-#
-# 说明:
-#   兼容 callback 服务和飞书网关的 /gw/feishu/send 接口
-#   会自动从 runtime/auth_token.json 读取并传递 auth_token 进行双向认证
-# ----------------------------------------------------------------------------
-_send_via_http_endpoint() {
-    local request_body="$1"
-    local target_url="${2:-}"
-    local log_prefix="${3:-http}"
-
-    # 构建目标 URL
-    if [ -z "$target_url" ]; then
-        target_url="${CALLBACK_SERVER_URL:-http://localhost:${CALLBACK_SERVER_PORT:-8080}}"
-    fi
-    target_url=$(echo "$target_url" | sed 's:/*$::')
-    # ws(s):// → http(s)://（GATEWAY_URL 可能是 ws 协议）
-    case "$target_url" in
-        wss://*) target_url="https://${target_url#wss://}" ;;
-        ws://*)  target_url="http://${target_url#ws://}" ;;
-    esac
-    local api_url="${target_url}/gw/feishu/send"
-
-    log "Sending via ${log_prefix}: $api_url"
-
-    # 获取 auth_token（用于双向认证）
-    local auth_token
-    auth_token=$(get_auth_token)
-    if [ -n "$auth_token" ]; then
-        log "Using auth_token for authentication"
-    fi
-
-    local http_code response
-    response=$(do_curl_post "$api_url" "$request_body" "$log_prefix" "$auth_token")
-    local curl_status=$?
-    http_code=$(echo "$response" | head -n 1)
-    response=$(echo "$response" | sed '1d')
-
-    if [ $curl_status -ne 0 ]; then
-        log "${log_prefix} failed: http=$http_code, response=$response"
-        # response 可能是 curl 错误信息或服务端返回的 JSON
-        if [ -n "$response" ]; then
-            # 尝试提取 JSON 中的 error 字段
-            local err_msg
-            err_msg=$(json_get "$response" "error" 2>/dev/null)
-            if [ -n "$err_msg" ] && [ "$err_msg" != "null" ]; then
-                echo "$err_msg"
-            else
-                # 使用原始响应（如 curl 错误信息）
-                echo "$response"
-            fi
-        else
-            echo "HTTP 请求失败 (http=$http_code)"
-        fi
-        return 1
-    fi
-
-    # 检查 success 字段
-    local success
-    success=$(json_get "$response" "success" | tr '[:upper:]' '[:lower:]')
-    if [ "$success" != "true" ] && [ "$success" != "1" ]; then
-        log "${log_prefix} failed: success=$success, response=$response"
-        # 提取 error 或 message 字段作为错误信息
-        local err_msg
-        err_msg=$(json_get "$response" "error")
-        if [ -z "$err_msg" ] || [ "$err_msg" = "null" ]; then
-            err_msg=$(json_get "$response" "message")
-        fi
-        if [ -n "$err_msg" ] && [ "$err_msg" != "null" ]; then
-            echo "$err_msg"
-        else
-            echo "服务端返回失败 (success=$success)"
         fi
         return 1
     fi
@@ -1486,7 +1409,7 @@ send_feishu_card() {
     if [ $result -ne 0 ]; then
         local fallback_title="Agent"
         local extracted_title
-        extracted_title=$(json_get "$card_json" "card.header.title.content")
+        extracted_title=$(json_get "$card_json" "card.header.title.content") || extracted_title=''
         if [ -n "$extracted_title" ] && [ "$extracted_title" != "null" ]; then
             fallback_title="$extracted_title"
         fi
@@ -1497,7 +1420,8 @@ send_feishu_card() {
             fallback_text="${fallback_text}（错误: ${error_msg}）"
         fi
 
-        send_feishu_text "$fallback_text"
+        # 降级文本尽力而为：发送成败不影响本函数返回值（仍如实上报卡片失败）
+        send_feishu_text "$fallback_text" || true
     fi
 
     # 发送成功且有 project_dir 时，记录目录使用（后台静默执行）
@@ -1630,14 +1554,15 @@ _send_feishu_card_http_endpoint() {
     # 移除末尾的逗号（如果有）
     extra_fields="${extra_fields%,}"
 
-    # 组装请求体
+    # 组装请求体（msg_type 由飞书 API 名 interactive 改为项目词表 card）。
+    # 本脚本写入即生效而网关需重启，须网关先行升级——旧网关只认 interactive
     if [ -n "$extra_fields" ]; then
-        request_body="{\"msg_type\":\"interactive\",\"content\":$card_content,\"owner_id\":\"$owner_id\",\"chat_id\":\"$chat_id\",$extra_fields}"
+        request_body="{\"msg_type\":\"card\",\"content\":$card_content,\"owner_id\":\"$owner_id\",\"chat_id\":\"$chat_id\",$extra_fields}"
     else
-        request_body="{\"msg_type\":\"interactive\",\"content\":$card_content,\"owner_id\":\"$owner_id\",\"chat_id\":\"$chat_id\"}"
+        request_body="{\"msg_type\":\"card\",\"content\":$card_content,\"owner_id\":\"$owner_id\",\"chat_id\":\"$chat_id\"}"
     fi
 
-    _send_via_http_endpoint "$request_body" "$target_url" "openapi-card"
+    send_via_gw_endpoint "/gw/feishu/send" "$request_body" "$target_url" "openapi-card"
 }
 
 # ----------------------------------------------------------------------------
@@ -1702,7 +1627,7 @@ send_feishu_text() {
         )
 
         log "Sending text message: ${message_text}"
-        _send_via_http_endpoint "$text_json" "$target_url" "openapi-text"
+        send_via_gw_endpoint "/gw/feishu/send" "$text_json" "$target_url" "openapi-text"
     else
         # Webhook 模式（默认）
         _send_via_webhook "$message_text" "$webhook_url" "webhook-text"
@@ -1868,7 +1793,7 @@ print(json.dumps(req, ensure_ascii=False))
     fi
 
     log "Sending post message (session=${session_id:-none}, reply_to=${reply_to_message_id:-none}): ${message_text:0:50}"
-    _send_via_http_endpoint "$request_json" "$target_url" "openapi-post"
+    send_via_gw_endpoint "/gw/feishu/send" "$request_json" "$target_url" "openapi-post"
 }
 
 # =============================================================================
@@ -1902,86 +1827,10 @@ build_ask_question_card() {
     local request_id="$5"
     local owner_id="$6"
 
-    # 使用 Python 动态构建表单元素（通过环境变量传递 JSON，避免 stdin 和 heredoc 冲突）
+    # 表单元素由平台无关的解析层渲染（src/shared/ask_question.py，与微信文本
+    # 渲染共用同一份题号/选项语义）；通过环境变量传 JSON，避免 stdin 冲突
     local form_elements
-    form_elements=$(QUESTIONS_JSON="$questions_json" "$PYTHON3" << 'PYTHON_SCRIPT'
-import json
-import sys
-import os
-
-try:
-    questions = json.loads(os.environ.get('QUESTIONS_JSON', '[]'))
-except:
-    print('[]')
-    sys.exit(1)
-
-elements = []
-
-for i, q in enumerate(questions):
-    question_text = q.get('question', '')
-    header = q.get('header', '')
-    options = q.get('options', [])
-    multi_select = q.get('multiSelect', False)
-
-    # 1. 问题标题 (序号 + header + 单选/多选标识 + question)
-    type_tag = '多选' if multi_select else '单选'
-    # 注意: 空 header 时不能用 **1. **（有空格），飞书 Markdown 会直接显示原始文本而非粗体
-    header_part = '**{}. {}**（{}）'.format(i + 1, header, type_tag) if header else '**{}.**（{}）'.format(i + 1, type_tag)
-    question_content = header_part + '\n' + question_text
-
-    elements.append({
-        'tag': 'markdown',
-        'content': question_content,
-        'text_align': 'left',
-        'text_size': 'normal_v2'
-    })
-
-    # 2. 下拉选择
-    select_options = []
-    for opt in options:
-        label = opt.get('label', '')
-        desc = opt.get('description', '')
-        display_text = label
-        if desc:
-            display_text = '{} - {}'.format(label, desc)
-        select_options.append({
-            'text': {'tag': 'plain_text', 'content': display_text},
-            'value': label
-        })
-
-    select_tag = 'multi_select_static' if multi_select else 'select_static'
-    select_element = {
-        'tag': select_tag,
-        'name': 'q_{}_select'.format(i),
-        'placeholder': {'tag': 'plain_text', 'content': '选择回答'},
-        'width': 'fill',
-        'options': select_options
-    }
-
-    elements.append(select_element)
-
-    # 3. 自定义输入框
-    custom_placeholder = '或者自定义输入（填写后会覆盖本题选项）' if not multi_select else '可在此补充自定义内容'
-    elements.append({
-        'tag': 'input',
-        'name': 'q_{}_custom'.format(i),
-        'input_type': 'text',
-        'placeholder': {'tag': 'plain_text', 'content': custom_placeholder},
-        'width': 'fill',
-        'margin': '4px 0px 12px 0px'
-    })
-
-    # 4. 分隔线（最后一个问题不加）
-    if i < len(questions) - 1:
-        elements.append({
-            'tag': 'hr',
-            'margin': '8px 0px 8px 0px'
-        })
-
-# 输出逗号分隔的 JSON 元素（非 JSON 数组），用于模板 {{ask_question_form_elements}} 文本替换
-print(','.join(json.dumps(e, ensure_ascii=False) for e in elements))
-PYTHON_SCRIPT
-)
+    form_elements=$(QUESTIONS_JSON="$questions_json" "$PYTHON3" "${SHARED_DIR}/ask_question.py" render-feishu)
 
     if [ -z "$form_elements" ] || [ "$form_elements" = "[]" ]; then
         log "Error: Failed to build form elements"
@@ -2078,6 +1927,11 @@ _feishu_send_user_prompt() {
 #   $1 - custom_footer_hint  自定义底部提示（可选，空则由卡片模板按有无按钮取默认）
 #   $2 - no_buttons          "true" 表示不生成交互按钮（降级模式）
 #
+# 返回:
+#   0 - 构建并发送成功
+#   1 - 构建或发送失败（send_feishu_card 内部已发降级文本告知用户，
+#       但文本无交互能力，调用方据此回退终端）
+#
 # 依赖变量:
 #   TOOL_NAME, PROJECT_NAME, TIMESTAMP, COMMAND_CONTENT, DESCRIPTION,
 #   TEMPLATE_COLOR, SESSION_ID, PROJECT_DIR, REQUEST_ID, OWNER_ID,
@@ -2096,7 +1950,9 @@ _feishu_send_permission_notification() {
     fi
 
     local card
-    card=$(build_permission_card "$TOOL_NAME" "$PROJECT_NAME" "$TIMESTAMP" "$COMMAND_CONTENT" "$DESCRIPTION" "$TEMPLATE_COLOR" "$buttons" "$SESSION_ID" "$custom_footer_hint")
+    if ! card=$(build_permission_card "$TOOL_NAME" "$PROJECT_NAME" "$TIMESTAMP" "$COMMAND_CONTENT" "$DESCRIPTION" "$TEMPLATE_COLOR" "$buttons" "$SESSION_ID" "$custom_footer_hint") || [ -z "$card" ]; then
+        return 1
+    fi
 
     # 传递 session_id、project_dir、callback_url、chat_id、reply_to 支持链式回复
     # webhook_url 不传：send_feishu_card 会自行从 FEISHU_WEBHOOK_URL 读取
@@ -2112,8 +1968,9 @@ _feishu_send_permission_notification() {
 #   $1 - questions_json  AskUserQuestion 的 questions 数组 JSON
 #
 # 返回:
-#   0 - 卡片构建成功（已尝试发送；发送失败由 send_feishu_card 内部降级处理）
-#   1 - 卡片构建失败（调用方据此回退终端）
+#   0 - 构建并发送成功
+#   1 - 构建或发送失败（send_feishu_card 内部已发降级文本告知用户，
+#       但文本无交互能力，调用方据此回退终端）
 #
 # 依赖变量:
 #   PROJECT_NAME, TIMESTAMP, SESSION_ID, PROJECT_DIR, REQUEST_ID, OWNER_ID,
@@ -2132,10 +1989,6 @@ _feishu_send_ask_question() {
     local ask_options
     ask_options=$(json_build_object "session_id" "$SESSION_ID" "project_dir" "$PROJECT_DIR" "callback_url" "$CALLBACK_SERVER_URL" "chat_id" "$RESOLVED_CHAT_ID" "reply_to" "$REPLY_TO_MSG_ID")
     send_feishu_card "$ask_card" "$ask_options"
-
-    # 发送失败不上报：send_feishu_card 内部已降级发送文本通知告知用户，
-    # 此处返回 0 让调用方继续等待 socket 决策（与卡片构建失败区分开）
-    return 0
 }
 
 # ----------------------------------------------------------------------------

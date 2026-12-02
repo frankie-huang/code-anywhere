@@ -190,7 +190,7 @@ class TelemetryStore:
                         "[telemetry] Rate limited: client_id=%s, remaining=%ds",
                         client_id[:20], remaining
                     )
-                    return 'rate_limited', "Rate limited, retry after %d seconds" % remaining
+                    return 'rate_limited', f"Rate limited, retry after {remaining} seconds"
 
             # IP 速率限制检查（有副作用：count+1，放在 client_id 检查之后）
             if client_ip:
@@ -207,7 +207,7 @@ class TelemetryStore:
                         "[telemetry] IP rate limited: ip=%s, count=%d, remaining=%ds",
                         client_ip, ip_data['count'], remaining
                     )
-                    return 'rate_limited', "IP rate limited, retry after %d seconds" % remaining
+                    return 'rate_limited', f"IP rate limited, retry after {remaining} seconds"
 
                 # 增加计数
                 ip_data['count'] += 1

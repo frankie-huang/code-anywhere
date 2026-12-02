@@ -4,11 +4,12 @@
 使用方: callback.py
 
 管理运行时通知配置覆盖（如 @ 谁、@ 时段），持久化到 runtime/notify_config.json。
-用户通过飞书 /notify 命令修改，Shell 侧 feishu.sh 在构建卡片时读取。
+用户通过 /notify 命令修改配置，hook 脚本读取对应字段。
 
 飞书网关不应直接调用此 Store，应通过 Callback 后端的 HTTP 接口间接访问。
 """
 
+import re
 import time
 import logging
 from typing import Dict, Any
@@ -18,21 +19,30 @@ from stores.json_store import JsonStore
 logger = logging.getLogger(__name__)
 
 
+HOOK_NAMES = ('prompt', 'permission', 'stop')
+
+
 class NotifyConfigStore(JsonStore):
     """管理运行时通知配置覆盖（单例 + 文件持久化）
 
     存储格式 (notify_config.json):
     {
-        "at_user": "all",           // @ 谁: self/all/<user_id>/off
-        "at_start": "08:00",        // @ 时段起始（可选）
-        "at_end": "22:00",          // @ 时段结束（可选）
-        "permission_delay": 60,     // 权限通知延迟秒数（可选）
+        "at_user": "all",                   // @ 谁: self/all/<user_id>/off
+        "at_start": "08:00",                // @ 时段起始（可选）
+        "at_end": "22:00",                  // @ 时段结束（可选）
+        "permission_delay": 60,             // 权限通知延迟秒数（可选）
+        "template": "my-style",             // 模板档位名（目录名，限字母数字-_；可选，缺省默认档）
+        "hook_prompt_enabled": true,        // UserPromptSubmit 通知开关
+        "hook_permission_enabled": true,    // PermissionRequest 通知开关
+        "hook_stop_enabled": true,          // Stop 通知开关
         "updated_at": 1749582880
     }
 
     - at_user 不存在时等同于 self（@ owner）
     - at_start/at_end 不存在时等同于 always（全天 @）
     - permission_delay 不存在时默认 0（立即发送）
+    - template 不存在时为默认档（根目录平铺模板，档位目录级联见渲染层）
+    - 三个 hook 通知开关默认均为 true（开启）
     - 文件不存在时等同于全部默认
     """
 
@@ -41,6 +51,7 @@ class NotifyConfigStore(JsonStore):
 
     def _post_init(self):
         self._migrate_permission_delay()
+        self._migrate_hook_switches()
 
     def get_config(self) -> Dict[str, Any]:
         """读取完整配置。文件不存在或解析失败返回 {}。"""
@@ -128,6 +139,49 @@ class NotifyConfigStore(JsonStore):
             data['updated_at'] = int(time.time())
             return self._save(data)
 
+    def set_template_variant(self, variant: str) -> bool:
+        """设置通知模板档位（merge，保留其他字段）。
+
+        Args:
+            variant: 档位名（任意自定义名，限字母数字-_——即模板目录
+                名；渲染层按档位子目录级联，目录或模板缺失时回退默认）
+
+        Returns:
+            是否保存成功
+        """
+        value = variant.strip() if isinstance(variant, str) else ''
+        # 档位名即模板目录名：限安全字符集（防路径穿越），不设枚举；
+        # default 为保留名（无档位/回退默认的哨兵，清除命令专用）
+        if value == 'default' or not re.fullmatch(r'[A-Za-z0-9_-]+', value):
+            return False
+        with self._file_lock:
+            data = self._load()
+            data['template'] = value
+            data['updated_at'] = int(time.time())
+            return self._save(data)
+
+    def clear_template_variant(self) -> bool:
+        """清除模板档位覆盖，回退默认档（保留其他字段）。
+
+        Returns:
+            是否保存成功
+        """
+        with self._file_lock:
+            data = self._load()
+            data.pop('template', None)
+            data['updated_at'] = int(time.time())
+            return self._save(data)
+
+    def set_hook_switch(self, name: str, enabled: bool) -> bool:
+        """开启或关闭指定 hook 的通知。"""
+        if name not in HOOK_NAMES or not isinstance(enabled, bool):
+            return False
+        with self._file_lock:
+            data = self._load()
+            data[f'hook_{name}_enabled'] = enabled
+            data['updated_at'] = int(time.time())
+            return self._save(data)
+
     # =========================================================================
     # 迁移
     # =========================================================================
@@ -154,3 +208,22 @@ class NotifyConfigStore(JsonStore):
             logger.info("[notify-config-store] Migrated PERMISSION_NOTIFY_DELAY=%d", delay)
         else:
             logger.warning("[notify-config-store] Failed to migrate PERMISSION_NOTIFY_DELAY")
+
+    def _migrate_hook_switches(self) -> None:
+        """仅补齐尚未迁移的开关，保留用户通过 /notify 写入的值。"""
+        from config import get_config
+
+        data = self._load()
+        legacy_keys = {'prompt': 'HOOK_USER_PROMPT_ENABLED',
+                       'permission': 'HOOK_PERMISSION_ENABLED',
+                       'stop': 'HOOK_STOP_ENABLED'}
+        changed = False
+        for name, env_key in legacy_keys.items():
+            key = f'hook_{name}_enabled'
+            if key not in data:
+                data[key] = get_config(env_key, 'true') != 'false'
+                changed = True
+        if changed:
+            data['updated_at'] = int(time.time())
+            if not self._save(data):
+                logger.warning("[notify-config-store] Failed to migrate hook switches")

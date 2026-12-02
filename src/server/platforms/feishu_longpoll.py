@@ -16,10 +16,10 @@
     - 每应用最多 50 个长连接
 
 使用方式:
-    from services.feishu_longpoll import start_feishu_longpoll
+    from platforms.feishu_longpoll import start_feishu_longpoll
     start_feishu_longpoll(app_id, app_secret, event_handler)
 
-    from services.feishu_longpoll import stop_feishu_longpoll
+    from platforms.feishu_longpoll import stop_feishu_longpoll
     stop_feishu_longpoll()
 """
 

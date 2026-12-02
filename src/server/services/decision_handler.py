@@ -136,6 +136,8 @@ def handle_decision(
             else:
                 decision = Decision.allow_with_updated_permissions(permission_suggestions)
         decision_type = 'allow'
+    # deny 和 interrupt 的拒绝文案均须保持单行，避开英文双引号、反斜杠和控制字符。
+    # Shell 按行读取 decision.message，Claude 输出端直接将其嵌入 JSON 字符串。
     elif action == 'deny':
         decision = Decision.deny('用户拒绝')
         decision_type = 'deny'

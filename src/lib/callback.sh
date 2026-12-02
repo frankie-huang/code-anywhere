@@ -11,12 +11,15 @@
 #   get_auth_token()          - 读取存储的 auth_token（网关双向认证）
 #   do_curl_post()            - 通用 JSON POST 请求
 #   do_callback_post()        - 向 Callback 后端 /cb/* 路由发送 POST
+#   send_via_gw_endpoint()    - 向网关侧 /gw/<platform>/* 端点发送 POST
+#                               （endpoint 参数化，各平台实现共用）
 #   get_gateway_url()         - 解析网关地址（部署拓扑决定，与平台无关）
 #   get_notify_config()       - 读取运行时通知配置覆盖
+#   get_template_variant()    - 读取模板档位名（渲染层目录级联用）
 #   query_chat_id()           - 查询 session 对应的 chat_id（后端查询原语，
 #                               im.sh 的 get_chat_id 在非 feishu 平台转调它）
 #   check_skip_user_prompt()  - 检查本次 prompt 是否由 IM 发起（需跳过同步）
-#   report_session_meta()     - 上报会话元数据（白名单 env 快照 + transcript 路径）
+#   report_session_meta()     - 上报会话元数据（project_dir/agent_type + 白名单 env 快照 + transcript 路径）
 #   resolve_at_target()       - 判定本次通知该 @ 谁
 #   build_response_content()  - 构建平台面向的响应正文（截断 + truncated 标记）
 #   agent_display_name()      - Agent 展示名
@@ -70,7 +73,7 @@ CALLBACK_SERVER_URL=$(get_config "CALLBACK_SERVER_URL" "http://localhost:$CALLBA
 # ----------------------------------------------------------------------------
 # get_auth_token - 获取存储的 auth_token
 # ----------------------------------------------------------------------------
-# 功能: 从 runtime/auth_token.json 读取存储的 auth_token
+# 功能: 从 runtime/auth_token_<platform>.json 读取存储的 auth_token
 #
 # 输出:
 #   echos 返回: auth_token 字符串，不存在则返回空字符串
@@ -79,7 +82,7 @@ CALLBACK_SERVER_URL=$(get_config "CALLBACK_SERVER_URL" "http://localhost:$CALLBA
 #   用于网关注册后的双向认证
 # ----------------------------------------------------------------------------
 get_auth_token() {
-    # AUTH_TOKEN_FILE 由 core.sh 定义，指向 runtime/auth_token.json
+    # AUTH_TOKEN_FILE 由 core.sh 定义，指向 runtime/auth_token_<platform>.json
 
     if [ ! -f "$AUTH_TOKEN_FILE" ]; then
         log "auth_token file not found: $AUTH_TOKEN_FILE"
@@ -96,7 +99,7 @@ get_auth_token() {
     fi
 
     local token
-    token=$(json_get "$token_data" "auth_token")
+    token=$(json_get "$token_data" "auth_token") || token=''
     echo "$token"
 }
 
@@ -210,6 +213,97 @@ do_callback_post() {
 }
 
 # ----------------------------------------------------------------------------
+# send_via_gw_endpoint - 向网关的 /gw/<platform>/send 端点发送消息（平台无关）
+# ----------------------------------------------------------------------------
+# 功能: 通过指定服务器的网关发送端点投递消息，自动处理 auth_token 双向
+#       认证与 ws→http 协议转换
+#
+# 参数:
+#   $1 - endpoint_path  端点路径（如 /gw/feishu/send、/gw/wechat/send）
+#   $2 - request_body   请求 JSON 字符串
+#   $3 - target_url     目标服务器 URL（可选，默认使用 CALLBACK_SERVER_URL）
+#   $4 - log_prefix     日志前缀 (可选，默认 "http")
+#
+# 返回:
+#   0 - 发送成功
+#   1 - 发送失败（失败时输出错误信息到 stdout）
+# ----------------------------------------------------------------------------
+send_via_gw_endpoint() {
+    local endpoint_path="$1"
+    local request_body="$2"
+    local target_url="${3:-}"
+    local log_prefix="${4:-http}"
+
+    # 构建目标 URL
+    if [ -z "$target_url" ]; then
+        target_url="${CALLBACK_SERVER_URL:-http://localhost:${CALLBACK_SERVER_PORT:-8080}}"
+    fi
+    target_url=$(echo "$target_url" | sed 's:/*$::')
+    # ws(s):// → http(s)://（GATEWAY_URL 可能是 ws 协议）
+    case "$target_url" in
+        wss://*) target_url="https://${target_url#wss://}" ;;
+        ws://*)  target_url="http://${target_url#ws://}" ;;
+    esac
+    local api_url="${target_url}${endpoint_path}"
+
+    log "Sending via ${log_prefix}: $api_url"
+
+    # 获取 auth_token（用于双向认证）
+    local auth_token
+    auth_token=$(get_auth_token)
+    if [ -n "$auth_token" ]; then
+        log "Using auth_token for authentication"
+    fi
+
+    local http_code response
+    response=$(do_curl_post "$api_url" "$request_body" "$log_prefix" "$auth_token")
+    local curl_status=$?
+    http_code=$(echo "$response" | head -n 1)
+    response=$(echo "$response" | sed '1d')
+
+    if [ $curl_status -ne 0 ]; then
+        log "${log_prefix} failed: http=$http_code, response=$response"
+        # response 可能是 curl 错误信息或服务端返回的 JSON
+        if [ -n "$response" ]; then
+            # 尝试提取 JSON 中的 error 字段
+            local err_msg
+            err_msg=$(json_get "$response" "error" 2>/dev/null) || err_msg=''
+            if [ -n "$err_msg" ] && [ "$err_msg" != "null" ]; then
+                echo "$err_msg"
+            else
+                # 使用原始响应（如 curl 错误信息）
+                echo "$response"
+            fi
+        else
+            echo "HTTP 请求失败 (http=$http_code)"
+        fi
+        return 1
+    fi
+
+    # 检查 success 字段
+    local success
+    success=$(json_get "$response" "success") || success=''
+    if [[ "$success" != [Tt][Rr][Uu][Ee] && "$success" != 1 ]]; then
+        log "${log_prefix} failed: success=$success, response=$response"
+        # 提取 error 或 message 字段作为错误信息
+        local err_msg
+        err_msg=$(json_get "$response" "error") || err_msg=''
+        if [ -z "$err_msg" ] || [ "$err_msg" = "null" ]; then
+            err_msg=$(json_get "$response" "message") || err_msg=''
+        fi
+        if [ -n "$err_msg" ] && [ "$err_msg" != "null" ]; then
+            echo "$err_msg"
+        else
+            echo "服务端返回失败 (success=$success)"
+        fi
+        return 1
+    fi
+
+    log "${log_prefix} succeeded"
+    return 0
+}
+
+# ----------------------------------------------------------------------------
 # get_gateway_url - 解析网关地址
 # ----------------------------------------------------------------------------
 # 功能: 确定 Hook 发送消息的目标服务地址
@@ -248,6 +342,22 @@ get_notify_config() {
         return 0
     fi
     cat "$config_file" 2>/dev/null
+}
+
+# ----------------------------------------------------------------------------
+# get_template_variant - 读取模板档位名（/notify template 设置）
+# ----------------------------------------------------------------------------
+# 功能: 从 runtime/notify_config.json 读取 template 档位，纯透传档位名。
+#       渲染层目录级联：{模板目录}/{档位}/{文件} 存在则用档位版，否则
+#       回退根目录默认模板——档位套件按消息类型增量覆盖；档位目录
+#       未建（如 full/ 尚不存在）同样回退默认，建目录即生效
+# 输出: echos 返回: 档位名（如 simple/full）；无配置/读取失败输出空（默认档）
+# ----------------------------------------------------------------------------
+get_template_variant() {
+    local config_json
+    config_json=$(get_notify_config)
+    [ -n "$config_json" ] || return 0
+    json_get "$config_json" "template" || return 0
 }
 
 # =============================================================================
@@ -310,14 +420,14 @@ query_chat_id() {
 
     # 检查 muted 状态：muted 的 session 直接返回哨兵值，跳过后续发送
     local muted
-    muted=$(json_get "$response" "muted")
+    muted=$(json_get "$response" "muted") || muted=false
     if [ "$muted" = "true" ]; then
         echo "$MUTED_SENTINEL"
         return 0
     fi
 
     local chat_id
-    chat_id=$(json_get "$response" "chat_id")
+    chat_id=$(json_get "$response" "chat_id") || chat_id=''
     # 移除可能的引号
     chat_id=$(echo "$chat_id" | sed 's/^"//;s/"$//')
 
@@ -362,7 +472,7 @@ check_skip_user_prompt() {
     fi
 
     local skip_flag
-    skip_flag=$(json_get "$response" "skip")
+    skip_flag=$(json_get "$response" "skip") || skip_flag=false
     if [ "$skip_flag" = "true" ]; then
         echo "true"
     else
@@ -371,16 +481,17 @@ check_skip_user_prompt() {
 }
 
 # ----------------------------------------------------------------------------
-# report_session_meta - 把会话元数据上报给 callback（env 快照 + transcript 路径）
+# report_session_meta - 把会话元数据上报给 callback（project_dir/agent_type + env 快照 + transcript 路径）
 # ----------------------------------------------------------------------------
 # 功能:
 #   hook 是 agent 的子进程，天然持有后端关心的会话元数据：
-#   1. 实际生效的 env 快照：按 SESSION_ENV_WHITELIST 配置取出匹配项，
+#   1. project_dir/agent_type：随同上送供建档
+#   2. 实际生效的 env 快照：按 SESSION_ENV_WHITELIST 配置取出匹配项，
 #      后端写入 session.env_overrides，续聊时 AgentAdapter 读出作 K=V 前缀注入
-#   2. transcript 文件路径：后端写入 session.transcript_path，事后提取
+#   3. transcript 文件路径：后端写入 session.transcript_path，事后提取
 #      会话答复时使用（transcript 在 agent 本机，后端无法自行定位）
 #   payload 中出现的字段才上报（合并语义，后端只更新出现的字段），
-#   两者皆空时跳过请求。
+#   env/transcript/project_dir 皆空时跳过请求。
 #
 # 白名单格式（SESSION_ENV_WHITELIST）:
 #   逗号或空格分隔；末尾带 * 视作前缀通配，否则视作精确名。
@@ -388,7 +499,9 @@ check_skip_user_prompt() {
 #
 # 参数:
 #   $1 - session_id        当前会话 ID（必填，空则跳过）
-#   $2 - transcript_path   hook 事件 stdin 中的 transcript 路径（可选）
+#   $2 - project_dir       hook 事件 stdin 中的 cwd（可选，供建档）
+#   $3 - agent_type        本路由推断的 agent 类型（可选，供建档）
+#   $4 - transcript_path   hook 事件 stdin 中的 transcript 路径（可选）
 #
 # 行为:
 #   - 失败时仅记录日志，不影响主流程（best-effort）
@@ -396,7 +509,9 @@ check_skip_user_prompt() {
 # ----------------------------------------------------------------------------
 report_session_meta() {
     local session_id="$1"
-    local transcript_path="${2:-}"
+    local project_dir="${2:-}"
+    local agent_type="${3:-}"
+    local transcript_path="${4:-}"
     [ -z "$session_id" ] && return 0
 
     local whitelist
@@ -430,9 +545,18 @@ report_session_meta() {
         done < <(env 2>/dev/null)
     fi
 
-    # 组装 payload：出现的字段才写入（transcript_path 几乎每个 hook 事件都有，
-    # 故无论 env 白名单是否配置，请求通常都会发出）
+    # 组装 payload：出现的字段才写入（transcript_path 几乎每个 hook 事件
+    # 都有，故无论 env 白名单是否配置，请求通常都会发出）
     local fields="\"session_id\":\"$session_id\""
+    # project_dir 单独可触发请求（建档）；agent_type 只是建档随附字段，
+    # 缺 project_dir 时后端无从建档、单独上送无意义，不参与跳过判定
+    if [ -n "$project_dir" ] && [ "$project_dir" != "null" ]; then
+        fields="${fields},\"project_dir\":\"$(json_escape "$project_dir")\""
+        has_any=1
+    fi
+    if [ -n "$agent_type" ] && [ "$agent_type" != "null" ]; then
+        fields="${fields},\"agent_type\":\"$(json_escape "$agent_type")\""
+    fi
     if [ -n "$json_pairs" ]; then
         fields="${fields},\"env\":{${json_pairs}}"
         has_any=1

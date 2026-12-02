@@ -11,14 +11,13 @@ OpenAPI 模式下：
 注册接口：{GATEWAY_URL}/gw/register
 """
 
-import json
 import logging
 import threading
-import urllib.request
 import urllib.error
 from typing import Optional, Tuple, Dict, Any
 
-from utils.http_client import DEFAULT_HTTP_TIMEOUT
+from stores.auth_token_store import AuthTokenStore
+from utils.http_client import post_json
 
 logger = logging.getLogger(__name__)
 
@@ -27,14 +26,23 @@ def build_binding_params() -> Dict[str, Any]:
     """组装注册时的 per-user 配置默认值（WS 隧道与 HTTP 注册共用）
 
     平台自有默认值经 adapter 提供（default_binding_params）；Agent 命令
-    表与默认聊天目录是平台无关项，在此合并。
+    表与默认聊天目录是平台无关项，在此合并；无静态密钥的平台附带
+    会话凭据（get_im_token），供网关侧生成 auth_token 与初始化 API 客户端。
     """
     from config import DEFAULT_CHAT_DIR, DEFAULT_CHAT_FOLLOW_THREAD, get_default_agent
     from agents import get_all_agent_commands
     from platforms import get_im_adapter
 
+    adapter = get_im_adapter()
     all_cmds = get_all_agent_commands()
-    binding_params = get_im_adapter().default_binding_params()
+
+    # 平台相关：自有默认值 + 会话凭据（无静态密钥的平台才有）
+    binding_params = adapter.default_binding_params()
+    im_token = adapter.get_im_token()
+    if im_token:
+        binding_params['im_token'] = im_token
+
+    # 平台无关：Agent 命令表与默认聊天目录
     binding_params.update({
         'default_agent': get_default_agent(),
         'claude_commands': all_cmds.get('claude'),
@@ -50,8 +58,7 @@ class AutoRegister:
 
     Callback 后端启动时自动向飞书网关注册获取 auth_token。
     """
-
-    _instance = None  # type: Optional[AutoRegister]
+    _instance: Optional['AutoRegister'] = None
     _lock = threading.Lock()
 
     def __init__(self, callback_url: str, owner_id: str, gateway_url: str):
@@ -134,7 +141,7 @@ class AutoRegister:
         if success:
             logger.info(f"[auto-register] Registration successful: {message}")
         else:
-            logger.warning(f"[auto-register] Registration failed: {message}")
+            logger.error(f"[auto-register] Registration failed: {message}")
 
     def _do_register(
         self,
@@ -158,34 +165,27 @@ class AutoRegister:
             binding_params = {}
         api_url = register_url.rstrip('/')
 
+        # 已有 auth_token 随请求上送，供网关换绑门比对（首绑忽略）
+        token_store = AuthTokenStore.get_instance()
         request_data = {
             'callback_url': callback_url,
             'owner_id': owner_id,
+            'auth_token': token_store.get() if token_store else '',
         }
         request_data.update(binding_params)
 
         logger.info(f"[auto-register] Registering to gateway: {api_url}")
 
         try:
-            req = urllib.request.Request(
-                api_url,
-                data=json.dumps(request_data).encode('utf-8'),
-                headers={'Content-Type': 'application/json'},
-                method='POST'
-            )
-
-            # 创建无代理的 opener
-            no_proxy_handler = urllib.request.ProxyHandler({})
-            opener = urllib.request.build_opener(no_proxy_handler)
-            with opener.open(req, timeout=DEFAULT_HTTP_TIMEOUT) as response:
-                response_data = json.loads(response.read().decode('utf-8'))
-                if response_data.get('success'):
-                    logger.info("[auto-register] Registration accepted")
-                    return True, response_data.get('message', 'Accepted')
-                else:
-                    error = response_data.get('error', 'Unknown error')
-                    logger.warning(f"[auto-register] Registration failed: {error}")
-                    return False, error
+            # 无代理 JSON POST，与 forward_via_ws_or_http 共用同一底层
+            # （HTTPError 的 body 透传待 TODO.md 第 121 条统一修）
+            response_data = post_json(api_url, request_data)
+            if response_data.get('success'):
+                logger.info("[auto-register] Registration accepted")
+                return True, response_data.get('message', 'Accepted')
+            error = response_data.get('error', 'Unknown error')
+            logger.error(f"[auto-register] Registration failed: {error}")
+            return False, error
 
         except urllib.error.HTTPError as e:
             error_msg = f"HTTP {e.code}: {e.reason}"

@@ -1,0 +1,53 @@
+{
+  "msg_type": "interactive",
+  "card": {
+    "schema": "2.0",
+    "config": {
+      "update_multi": true,
+      "style": {
+        "text_size": {
+          "normal_v2": {
+            "default": "normal",
+            "pc": "normal",
+            "mobile": "heading"
+          }
+        }
+      }
+    },
+    "header": {
+      "template": "green",
+      "title": {
+        "tag": "lark_md",
+        "content": "{{at_user}}✅ {{agent_display_name}} 处理完成 [{{session_id}}]"
+      },
+      "padding": "12px 8px 12px 8px"
+    },
+    "body": {
+      "direction": "vertical",
+      "elements": [
+        {
+          "tag": "column_set",
+          "flex_mode": "stretch",
+          "horizontal_spacing": "8px",
+          "horizontal_align": "left",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "background_style": "grey-50",
+              "elements": [
+                {{response_elements}}
+              ],
+              "padding": "12px 12px 12px 12px",
+              "vertical_spacing": "8px",
+              "horizontal_align": "left",
+              "vertical_align": "top",
+              "weight": 1
+            }
+          ],
+          "margin": "0px 0px 0px 0px"
+        }
+      ]
+    }
+  }
+}

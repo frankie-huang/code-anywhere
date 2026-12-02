@@ -18,7 +18,7 @@ POST 路由:
 - /cb/session/get-chat-id: 根据 session_id 获取 chat_id
 - /cb/session/get-last-message-id: 获取 session 的最近消息 ID
 - /cb/session/set-last-message-id: 设置 session 的最近消息 ID
-- /cb/session/set-meta: 记录 session 元数据（env 快照 + transcript 路径，hook 调用，合并语义）
+- /cb/session/set-meta: 记录 session 元数据（记录不存在时凭 project_dir/agent_type 创建；合并语义，hook 调用）
 - /cb/session/check-skip-user-prompt: 检查并清除跳过用户 prompt 标志
 - /cb/session/ensure-chat: 确保 session 有 chat_id（group 模式懒创建群聊）
 - /cb/session/get-info: 按 session_id 返回 session 权威字段（command 等）
@@ -33,7 +33,7 @@ POST 路由:
 - /cb/directory/record-usage: 记录目录使用
 - /cb/directory/recent-dirs: 获取近期工作目录
 - /cb/directory/browse-dirs: 浏览子目录
-- /cb/notify/config: 设置/查询运行时通知配置覆盖（@ 谁、@ 时段）
+- /cb/notify/config: 设置/查询运行时通知配置覆盖（@ 谁、@ 时段、模板档位）
 """
 
 import base64
@@ -42,7 +42,7 @@ import logging
 import os
 import re
 import threading
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, Tuple
 
 from services.auth_token import check_global_auth_token
 from services.request_manager import RequestManager
@@ -91,7 +91,7 @@ def handle_status(handler):
     stats = RequestManager.get_instance().get_stats()
     result = {
         'status': 'ok',
-        'mode': 'socket-based (timeout: %ds)' % PERMISSION_REQUEST_TIMEOUT,
+        'mode': f'socket-based (timeout: {PERMISSION_REQUEST_TIMEOUT}s)',
         **stats
     }
 
@@ -238,28 +238,14 @@ def handle_get_chat_id(data: Dict[str, Any], headers: Dict[str, str]) -> Tuple[i
         logger.error("[callback] handle_get_chat_id: SessionChatStore not initialized")
         return 500, {'chat_id': '', 'muted': False}
 
-    chat_id = store.get_active_chat_id(session_id)   # 过滤 dissolved + expired（已解散群无可用 chat_id）
-    muted = store.is_session_muted(session_id)       # 仅过滤 expired（mute 是 session 维度，与群解散无关）
-
-    # 目录级 mute 自动继承：仅对真正不存在（非 dissolved）的新 session 生效
-    if not chat_id and not muted and store.get_session(session_id, include_dissolved=True) is None:
-        project_dir = data.get('project_dir', '').strip()
-        if project_dir:
-            from stores.directory_store import DirectoryStore
-            dir_store = DirectoryStore.get_instance()
-            if dir_store and dir_store.is_dir_muted(project_dir):
-                # 创建 muted session 记录（只写 project_dir + agent_type + muted，无 chat_id）
-                agent_type = data.get('agent_type', '')
-                if not store.save(session_id, '', project_dir=project_dir, agent_type=agent_type):
-                    logger.error("[callback] Auto-muted session %s: save failed", session_id)
-                    return 200, {'chat_id': '', 'muted': False}
-                if store.mute_session(session_id) is None:
-                    logger.error("[callback] Auto-muted session %s: mute failed", session_id)
-                    return 200, {'chat_id': '', 'muted': False}
-                muted = True
-                logger.info("[callback] Auto-muted session %s (dir muted: %s)",
-                            session_id, project_dir)
-
+    # 单次锁内解析（读 chat_id/muted + 目录静音继承合一——无读间隙，
+    # 与 set-meta 并发建档天然串行；继承细节见 store 方法 docstring）
+    raw_project = data.get('project_dir')
+    project_dir = raw_project if isinstance(raw_project, str) else ''
+    raw_agent = data.get('agent_type')
+    agent_type = raw_agent if isinstance(raw_agent, str) else ''
+    chat_id, muted = store.resolve_chat_id_or_create(
+        session_id, project_dir, agent_type)
     return 200, {'chat_id': chat_id, 'muted': muted}
 
 
@@ -283,7 +269,7 @@ def handle_get_last_message_id(data: Dict[str, Any], headers: Dict[str, str]) ->
 
 
 def handle_set_last_message_id(data: Dict[str, Any], headers: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
-    """设置 session 的 last_message_id（飞书网关调用）"""
+    """设置 session 的 last_message_id（网关侧调用）"""
     from stores.session_chat_store import SessionChatStore
 
     if not check_global_auth_token(headers, '/cb/session/set-last-message-id'):
@@ -309,19 +295,19 @@ def handle_set_last_message_id(data: Dict[str, Any], headers: Dict[str, str]) ->
 
 
 def handle_set_session_meta(data: Dict[str, Any], headers: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
-    """记录 session 元数据（hook 调用，合并语义）
+    """记录 session 元数据（记录不存在时凭 project_dir/agent_type 建档，合并语义）
 
-    hook 进程（report_session_meta）上报的会话元数据，按「字段是否存在」
-    判断更新（缺失 = 不动，出现 = 更新，显式空串 = 清空）：
-    - env: 启动 agent 的 shell 白名单 env 快照（续聊时 AgentAdapter 取出
-      作为 K=V 前缀注入，覆盖用户 shell 全局 env）
-    - transcript_path: 会话 transcript 文件路径（事后提取会话答复用），
-      传空串清除记录中的路径
+    hook 进程（report_session_meta）上报的会话元数据：
+    - project_dir/agent_type: 记录不存在时据此建档（目录已静音则出生
+      即静音，born-muted）；存在但缺身份（空档）时补写；已有身份时
+      忽略——仅 agent_type 缺且本次带值时单独补写
+    - env: shell 白名单 env 快照（续聊时 AgentAdapter 取出作 K=V 前缀
+      注入）；缺失 = 不动，出现 = 更新，空 dict = 清除
+    - transcript_path: transcript 文件路径（事后提取会话答复用），
+      传空串清除
 
-    旧路由名 /cb/session/set-env 直接移除不保留别名：调用方只有 Shell
-    hook（report_session_meta），随 ./setup.sh update 与后端同步升级；
-    开发期直接 git pull/切分支不重启会有短暂 404，上报 best-effort、
-    下一 hook 事件自愈，可接受。
+    无 project_dir 且记录不存在时维持旧行为（写入被拒）——滚动升级
+    窗口内旧 hook 的 payload 不带身份，行为与升级前一致。
     """
     from stores.session_chat_store import SessionChatStore
 
@@ -333,6 +319,11 @@ def handle_set_session_meta(data: Dict[str, Any], headers: Dict[str, str]) -> Tu
     env = data.get('env')
     has_path = 'transcript_path' in data
     transcript_path = data.get('transcript_path', '')
+    # 身份字段：非字符串按未提供；原样落库不 strip（路径以 hook 上报为准）
+    raw_project = data.get('project_dir')
+    project_dir = raw_project if isinstance(raw_project, str) else ''
+    raw_agent = data.get('agent_type')
+    agent_type = raw_agent if isinstance(raw_agent, str) else ''
 
     if not session_id:
         return 400, {'success': False, 'error': 'Missing session_id'}
@@ -345,12 +336,24 @@ def handle_set_session_meta(data: Dict[str, Any], headers: Dict[str, str]) -> Tu
     if not store:
         return 500, {'success': False, 'error': 'SessionChatStore not initialized'}
 
-    if has_env:
-        if not store.set_env_overrides(session_id, env):
-            return 500, {'success': False, 'error': 'Failed to save env_overrides'}
-    if has_path:
-        if not store.set_transcript_path(session_id, transcript_path):
-            return 500, {'success': False, 'error': 'Failed to save transcript_path'}
+    # 无更新字段也无 project_dir 时保持空操作成功语义（与拆分前一致）；
+    # 仅 project_dir 无字段仍走下方建档
+    if not has_env and not has_path and not project_dir:
+        return 200, {'success': True}
+
+    # 记录不存在时凭 project_dir/agent_type 建档（目录静音继承由
+    # store 统一判定，born-muted）
+    if project_dir:
+        if not store.create_placeholder(session_id, project_dir, agent_type):
+            return 500, {'success': False, 'error': 'Failed to save session meta'}
+
+    # 单次锁内合并写入 env/transcript（值不变跳过写盘）
+    if has_env or has_path:
+        if not store.set_meta(
+                session_id,
+                transcript_path=transcript_path if has_path else None,
+                env=env if has_env else None):
+            return 500, {'success': False, 'error': 'Failed to save session meta'}
     return 200, {'success': True}
 
 
@@ -766,7 +769,7 @@ def handle_ensure_chat(data: Dict[str, Any], headers: Dict[str, str]) -> Tuple[i
     if ok:
         return 200, {'chat_id': result}
     else:
-        return 500, {'error': 'Failed to create group: %s' % result}
+        return 500, {'error': f'Failed to create group: {result}'}
 
 
 def handle_session_attach(data: Dict[str, Any], headers: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
@@ -964,14 +967,15 @@ def handle_notify_config(data: Dict[str, Any], headers: Dict[str, str]) -> Tuple
     响应:
         统一格式 {ok, config: {at_user, at_start?, at_end?}}
     """
-    from stores.notify_config_store import NotifyConfigStore
+    from stores.notify_config_store import HOOK_NAMES, NotifyConfigStore
 
     if not check_global_auth_token(headers, '/cb/notify/config'):
         return 401, {'error': 'Unauthorized'}
 
     action = data.get('action', '').strip()
     if action not in ('set_at', 'set_at_time', 'clear_at_time',
-                      'set_permission_delay', 'clear_permission_delay', 'query'):
+                      'set_permission_delay', 'clear_permission_delay',
+                      'set_template', 'clear_template', 'set_hook', 'query'):
         return 400, {'error': 'Invalid action'}
 
     store = NotifyConfigStore.get_instance()
@@ -1017,6 +1021,32 @@ def handle_notify_config(data: Dict[str, Any], headers: Dict[str, str]) -> Tuple
             return 400, {'error': 'Delay must be 0-86400'}
         if not store.set_permission_delay(delay):
             return 500, {'error': 'Failed to set delay'}
+        return 200, {'ok': True, 'config': store.get_config()}
+
+    if action == 'set_hook':
+        hook = data.get('hook')
+        enabled = data.get('enabled')
+        if hook not in HOOK_NAMES or not isinstance(enabled, bool):
+            return 400, {'error': 'Expected a valid hook name and boolean enabled'}
+        if not store.set_hook_switch(hook, enabled):
+            return 500, {'error': 'Failed to set hook switch'}
+        return 200, {'ok': True, 'config': store.get_config()}
+
+    if action == 'set_template':
+        raw_variant = data.get('template')
+        variant = raw_variant.strip() if isinstance(raw_variant, str) else ''
+        # 非字符串按未提供处理（str(None) 会得到合法形状的 'None'）；
+        # default 为保留名（无档位/回退默认的哨兵，清除命令专用）
+        if variant == 'default' or not re.fullmatch(
+                r'[A-Za-z0-9_-]+', variant):
+            return 400, {'error': 'Invalid template name'}
+        if not store.set_template_variant(variant):
+            return 500, {'error': 'Failed to set template'}
+        return 200, {'ok': True, 'config': store.get_config()}
+
+    if action == 'clear_template':
+        if not store.clear_template_variant():
+            return 500, {'error': 'Failed to clear template'}
         return 200, {'ok': True, 'config': store.get_config()}
 
     if action == 'clear_permission_delay':

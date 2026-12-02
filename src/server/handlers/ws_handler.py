@@ -1,8 +1,10 @@
 """
-WebSocket 隧道处理器
+WebSocket 隧道处理器（协议层）
 
-处理 WebSocket 隧道连接的生命周期：握手、认证、消息循环。
-从 http_handler.py 中拆分，专注 WS 隧道逻辑。
+处理 WebSocket 隧道连接的协议生命周期：HTTP 升级与握手、首条消息
+接收、帧收发循环（心跳 / 消息分类）。注册授权的编排（发起 / 完成 /
+确认 / 终止）在 services/ws_authorization.py，本模块只做协议处理与
+分发。
 
 线程模型：
     - 每个 WS 连接占用 ThreadedHTTPServer 的一个工作线程，连接期间不释放
@@ -42,6 +44,11 @@ import socket
 from typing import Any, Dict, List
 
 from handlers.responses import send_json
+from platforms import get_im_adapter
+from services.ws_authorization import (
+    ack_ws_authorization, enter_authorization_flow, renew_handshake,
+)
+from stores.binding_store import BindingStore
 from utils.ws_protocol import (
     ws_server_handshake, cleanup_socket_state,
     ws_recv, ws_send_text, ws_send_pong, ws_send_close,
@@ -62,7 +69,8 @@ def handle_ws_tunnel(handler: Any, params: Dict[str, List[str]]) -> None:
     2. 握手后客户端发送 register 消息
     3. 网关检查绑定记录和 auth_token：
        - 有绑定 + token 匹配：同一终端重连，直接续期
-       - 有绑定 + token 不匹配：新终端换绑，发起平台授权（飞书为发授权卡片）
+       - 有绑定 + token 不匹配：免授权平台拒绝（换绑门）；授权平台发起
+         换绑授权（飞书为发授权卡片）
        - 无绑定：首次注册，发起平台授权（飞书为发授权卡片）
     """
     from services.ws_registry import WebSocketRegistry
@@ -106,7 +114,7 @@ def handle_ws_tunnel(handler: Any, params: Dict[str, List[str]]) -> None:
 
     # 握手成功后，_WS_CLIENT_MODE_MAP 已写入 id(sock)。
     # _process_tunnel_connection 正常路径会进入 _ws_message_loop（其 finally 负责清理），
-    # 但早期退出路径（超时、协议错误、ws_send_auth_ok 失败等）需要此处 finally
+    # 但早期退出路径（超时、协议错误、send_auth_ok 失败等）需要此处 finally
     # 兜底清理，防止 pending 条目和协议层状态泄漏。
     try:
         _process_tunnel_connection(sock, handler, owner_id, registry)
@@ -121,28 +129,13 @@ def handle_ws_tunnel(handler: Any, params: Dict[str, List[str]]) -> None:
             pass
 
 
-def ws_send_auth_ok(sock: 'socket.socket', auth_token: str) -> None:
-    """通过 WebSocket 发送 auth_ok 消息（含平台附加字段，飞书为 bot_open_id）
-
-    WS 模式首次授权和续期重连共用此函数，确保 auth_ok 消息格式一致。
-    """
-    auth_ok_data = {
-        'type': 'auth_ok',
-        'auth_token': auth_token
-    }
-    from platforms import get_im_adapter
-    auth_ok_data.update(get_im_adapter().get_gateway_metadata())
-    msg = json.dumps(auth_ok_data)
-    ws_send_text(sock, msg)
-
-
 def _process_tunnel_connection(sock: socket.socket, handler: Any, owner_id: str, registry: Any) -> None:
     """处理握手后的隧道连接：接收 register 消息，分发认证路径，进入消息循环
 
     认证路径：
     - token 匹配：同一终端重连，直接续期（发 auth_ok，等 auth_ok_ack）
-    - token 不匹配/缺失：新终端换绑，发起平台授权（飞书为发授权卡片）
-    - 无绑定记录：首次注册，发起平台授权（飞书为发授权卡片）
+    - token 不匹配/缺失：发起换绑授权（old_ip 标识换绑场景）
+    - 无绑定记录：首次注册，发起平台授权
 
     Args:
         sock: 已完成握手的 WebSocket socket
@@ -150,8 +143,6 @@ def _process_tunnel_connection(sock: socket.socket, handler: Any, owner_id: str,
         owner_id: 飞书用户 ID
         registry: WebSocketRegistry 实例
     """
-    from stores.binding_store import BindingStore
-
     client_ip = handler.get_client_ip()
     logger.info("[ws/tunnel] Connection established: owner_id=%s, ip=%s", owner_id, client_ip)
 
@@ -209,80 +200,34 @@ def _process_tunnel_connection(sock: socket.socket, handler: Any, owner_id: str,
             if msg_auth_token and msg_auth_token == bound_auth_token:
                 # auth_token 匹配：同一终端重连，直接续期
                 logger.info("[ws/tunnel] auth_token matched, renewing for %s", owner_id)
-                from services.auth_token import generate_auth_token
-
-                from platforms import get_im_adapter
-                new_token = generate_auth_token(
-                    get_im_adapter().get_auth_secret(binding_params), owner_id)
-
-                # 添加到 pending 并暂存 auth_token 和绑定参数，
-                # 旧连接保持不动（继续路由请求），auth_ok_ack 收到后由 promote_pending 原子替换
-                request_id = registry.add_pending(owner_id, sock, client_ip)
-                if not request_id:
-                    ws_send_close(sock, 1008, 'too many pending connections')
-                    return
-                registry.set_pending_auth_token(owner_id, request_id, new_token)
-                pending_params = dict(binding_params)
-                pending_params['client_ip'] = client_ip
-                registry.set_pending_binding_params(owner_id, request_id, pending_params)
-
-                # 发送新 token，等待消息循环中的 auth_ok_ack 完成认证
-                ws_send_auth_ok(sock, new_token)
-
-                # 进入消息循环（pending 状态，等待 auth_ok_ack）
-                _ws_message_loop(sock, owner_id, registry, is_pending=True, request_id=request_id)
-                return
-            else:
-                # auth_token 不匹配或缺失：新终端，触发换绑授权卡片
-                if not registry.check_card_cooldown(owner_id):
-                    logger.warning("[ws/tunnel] Card cooldown for %s, rejecting", owner_id)
-                    ws_send_close(sock, 1008, 'too many requests')
-                    return
-
-                old_ip = existing_binding.get('registered_ip', '')
-                logger.info(
-                    "[ws/tunnel] auth_token mismatch for %s (has_token=%s), triggering rebind. old_ip=%s, new_ip=%s",
-                    owner_id, bool(msg_auth_token), old_ip, client_ip
-                )
-
-                request_id = registry.add_pending(owner_id, sock, client_ip)
-                if not request_id:
-                    ws_send_close(sock, 1008, 'too many pending connections')
-                    return
-
-                from platforms import get_im_adapter
-                card_sent = get_im_adapter().start_ws_authorization(
-                    owner_id, client_ip, request_id, binding_params,
-                    old_ip=old_ip
-                )
-                if card_sent:
-                    registry.set_card_cooldown(owner_id)
-
-                # 进入消息循环（pending 状态，等待用户授权）
-                _ws_message_loop(sock, owner_id, registry, is_pending=True, request_id=request_id)
+                request_id = renew_handshake(sock, owner_id, client_ip,
+                                             binding_params, registry)
+                if request_id:
+                    _ws_message_loop(sock, owner_id, registry,
+                                     is_pending=True, request_id=request_id)
                 return
 
-        # 无现有绑定，添加到 pending 并发起平台授权
-        if not registry.check_card_cooldown(owner_id):
-            logger.warning("[ws/tunnel] Card cooldown for %s, rejecting", owner_id)
-            ws_send_close(sock, 1008, 'too many requests')
+            # auth_token 不匹配或缺失：新终端，发起换绑授权（old_ip
+            # 空 = 旧 IP 未知，两种换绑形态都按换绑处理）
+            old_ip = existing_binding.get('registered_ip', '')
+            logger.info(
+                "[ws/tunnel] auth_token mismatch for %s (has_token=%s), triggering rebind. old_ip=%s, new_ip=%s",
+                owner_id, bool(msg_auth_token), old_ip, client_ip
+            )
+            request_id = enter_authorization_flow(
+                sock, owner_id, client_ip, binding_params, registry,
+                old_ip=old_ip)
+            if request_id:
+                _ws_message_loop(sock, owner_id, registry,
+                                 is_pending=True, request_id=request_id)
             return
 
-        request_id = registry.add_pending(owner_id, sock, client_ip)
-        if not request_id:
-            ws_send_close(sock, 1008, 'too many pending connections')
-            return
-
-        # 触发 WS 注册授权（飞书为发送授权卡片）
-        from platforms import get_im_adapter
-        card_sent = get_im_adapter().start_ws_authorization(
-            owner_id, client_ip, request_id, binding_params
-        )
-        if card_sent:
-            registry.set_card_cooldown(owner_id)
-
-        # 进入消息循环（pending 状态）
-        _ws_message_loop(sock, owner_id, registry, is_pending=True, request_id=request_id)
+        # 无现有绑定：发起注册授权（首绑也需 owner 确认——防占坑）
+        request_id = enter_authorization_flow(
+            sock, owner_id, client_ip, binding_params, registry)
+        if request_id:
+            _ws_message_loop(sock, owner_id, registry,
+                             is_pending=True, request_id=request_id)
         return
 
     # 未知消息类型
@@ -340,7 +285,15 @@ def _ws_message_loop(sock: socket.socket, owner_id: str, registry: Any, is_pendi
                 # 处理文本消息
                 try:
                     msg = json.loads(payload.decode('utf-8'))
-                    _handle_ws_message(sock, owner_id, msg, registry, request_id)
+                    if msg.get('type') == 'auth_ok_ack':
+                        # 注册流程事件（状态机输入）：客户端确认收到
+                        # auth_ok，升级成功即翻转，防紧随断连误入
+                        # pending 清理分支
+                        if ack_ws_authorization(owner_id, request_id,
+                                                registry):
+                            is_pending = False
+                    else:
+                        _handle_ws_message(sock, owner_id, msg, registry)
                 except json.JSONDecodeError as e:
                     logger.warning("[ws/tunnel] Invalid JSON from %s: %s", owner_id, e)
                 except Exception as e:
@@ -365,20 +318,27 @@ def _ws_message_loop(sock: socket.socket, owner_id: str, registry: Any, is_pendi
         # 原子清理连接（从 pending 或 authenticated 中移除）
         # 传入 sock 防止误删已被替换的新连接
         registry.cleanup_connection(owner_id, sock)
+        if is_pending and request_id:
+            # pending 期断开：取消平台侧对应的验证等待——残留等待会
+            # 消费重连后新请求的验证消息并误取消它
+            get_im_adapter().cancel_registration_wait(owner_id, request_id)
 
         # cleanup_socket_state 和 sock.close 由上层 handle_ws_tunnel 的 finally 统一处理
         logger.info("[ws/tunnel] Connection closed for %s", owner_id)
 
 
-def _handle_ws_message(sock: socket.socket, owner_id: str, msg: Dict[str, Any], registry: Any, request_id: str = '') -> None:
-    """处理 WebSocket 文本消息
+def _handle_ws_message(sock: socket.socket, owner_id: str,
+                       msg: Dict[str, Any], registry: Any) -> None:
+    """处理 WebSocket 传输层文本消息（无状态分发）
+
+    auth_ok_ack 是注册流程事件（状态机输入），不在此处理——由消息
+    循环分发到 services 层的 ack_ws_authorization。
 
     Args:
         sock: WebSocket socket
         owner_id: 飞书用户 ID
         msg: 消息内容
         registry: WebSocketRegistry 实例
-        request_id: 请求 ID（用于获取对应的 pending 数据）
     """
     msg_type = msg.get('type')
 
@@ -393,31 +353,6 @@ def _handle_ws_message(sock: socket.socket, owner_id: str, msg: Dict[str, Any], 
         if msg.get('id'):
             registry.handle_response(msg)
         logger.warning("[ws/tunnel] Error from %s: %s", owner_id, msg.get('message', ''))
-
-    elif msg_type == 'auth_ok_ack':
-        # 客户端确认收到 auth_ok（首次注册和续期共用路径）
-        # 先更新 BindingStore（确保客户端已收到新 token 后再持久化），再 promote
-        auth_token = registry.get_pending_auth_token(owner_id, request_id)
-        if auth_token:
-            # 更新 BindingStore（如果有暂存的绑定参数）
-            binding_params = registry.get_pending_binding_params(owner_id, request_id)
-            if binding_params:
-                from stores.binding_store import BindingStore
-                store = BindingStore.get_instance()
-                if store:
-                    store.upsert(
-                        owner_id, 'ws://tunnel', auth_token,
-                        binding_params.get('client_ip', ''),
-                        binding_params=binding_params
-                    )
-
-            # 原子地从 pending 升级为已认证连接
-            if registry.promote_pending(owner_id, request_id, auth_token):
-                logger.info("[ws/tunnel] Received auth_ok_ack, connection promoted for %s, request_id=%s", owner_id, request_id)
-            else:
-                logger.warning("[ws/tunnel] Received auth_ok_ack but promote_pending failed for %s", owner_id)
-        else:
-            logger.warning("[ws/tunnel] Received auth_ok_ack but no pending auth_token for %s, request_id=%s", owner_id, request_id)
 
     elif msg_type == 'ping':
         # 应用层 ping（通常用 WS 原生 ping，但保留应用层支持）

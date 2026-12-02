@@ -117,6 +117,7 @@ elif 无 owner_id（adapter.get_owner_id()）:
 ```
 src/
 ├── hook-router.sh              # 入口：统一路由
+├── setup_init.py               #   init 交互式初始化（setup.sh init 调用）
 ├── hooks/                      # Hook 处理层（事件处理器）
 │   ├── permission.sh           #   权限请求 → 飞书卡片 + Socket 等待
 │   ├── stop.sh                 #   会话停止 → 飞书通知 + 会话继续
@@ -125,6 +126,7 @@ src/
 │   ├── core.sh                 #   路径、环境、日志、get_config
 │   ├── callback.sh             #   平台无关的 Callback 后端客户端（HTTP/凭证/网关地址）
 │   ├── feishu.sh               #   ⚠️ 飞书平台实现：卡片构建 + API 调用（2180 行，待拆分）
+│   ├── wechat.sh               #   微信平台实现：模板渲染 + 通知文本 + 网关发送
 │   ├── im.sh                   #   IM 平台路由层（按 IM_PLATFORM 加载平台实现）
 │   ├── json.sh                 #   JSON 解析（jq/python3/grep 降级）
 │   ├── socket.sh               #   Socket IPC 客户端
@@ -136,10 +138,15 @@ src/
 │   ├── main.py                 #   服务编排与启动
 │   ├── config.py               #   统一配置读取
 │   ├── socket_client.py        #   Python Socket IPC 客户端
+│   ├── agents/                 #   Agent 适配层
+│   │   ├── __init__.py         #     AgentAdapter 基类、工厂、共享启动逻辑
+│   │   ├── claude.py           #     Claude CLI 适配器
+│   │   ├── codex.py            #     Codex CLI 适配器
+│   │   └── claude_permission_mcp.py # Claude 权限审批 MCP 桥（headless 模式）
 │   ├── handlers/               #   HTTP 请求处理层
 │   │   ├── http_handler.py     #     HTTP 路由分发
-│   │   ├── callback.py         #     权限决策回调 (/allow, /deny, ...)
-│   │   ├── agent.py            #     会话操作 (/cb/session/new, /continue)
+│   │   ├── callback.py         #     HTTP 路由处理（决策/会话/目录/通知配置等）
+│   │   ├── agent.py            #     会话操作 (/cb/agent/new, /continue)
 │   │   ├── feishu/             #     飞书事件处理（已拆分为包，12 文件）
 │   │   │   ├── __init__.py     #       事件路由门面 + _COMMANDS + re-export
 │   │   │   ├── authorization.py #      注册/换绑/解绑授权（卡片构建与结果处理）
@@ -153,23 +160,38 @@ src/
 │   │   │   ├── group.py        #       群聊 CRUD + HTTP 端点
 │   │   │   ├── mute.py         #       /mute /unmute
 │   │   │   └── notify.py       #       /notify
+│   │   ├── transcript.py       #     /copy 答复提取（读 transcript 路径）
+│   │   ├── wechat/             #     微信事件处理（已拆分为包，6 文件）
+│   │   │   ├── __init__.py     #       包门面（re-export 处理器；端点由 adapter.gateway_routes 声明）
+│   │   │   ├── event.py        #       入站事件业务路由（引用命中/未命中/默认会话）
+│   │   │   ├── command.py      #       命令处理（三级定位 + 核心调用 + 回执）
+│   │   │   ├── answer.py       #       问卷作答解析（编号协议 → form_value）
+│   │   │   ├── registration.py #       /bind 注册完成编排（HTTP/WS 两形态）
+│   │   │   └── gateway.py      #       网关出站端点（/gw/wechat/send、typing）
 │   │   ├── register.py         #     网关注册（平台无关编排）
 │   │   ├── ws_handler.py       #     WebSocket 隧道入口
-│   │   ├── permission_mcp.py   #     MCP 权限桥接
 │   │   ├── outbound.py         #     IM 出站门面（平台无关，转发 adapter.cb_*）
-│   │   └── responses.py        #     HTTP 响应写回（send_json/send_html）
+│   │   └── responses.py        #     HTTP 响应写回（send_json/send_html_response）
 │   ├── platforms/              #   IM 平台适配层（平台抽象框架）
 │   │   ├── base.py             #     IMAdapter 接口（四档强制力）+ GroupCapable 混入
 │   │   ├── models.py           #     入站事件中立模型 IMEvent（框架自带契约类型）
 │   │   ├── feishu_adapter.py   #     飞书实现（生命周期/出站/授权/事件解析/群聊）
+│   │   ├── feishu_api.py       #     飞书 OpenAPI 客户端（token 管理/消息发送）
+│   │   ├── feishu_longpoll.py  #     飞书 WebSocket 事件接收（纯 SDK 封装，事件入口由适配层注入）
+│   │   ├── wechat_adapter.py   #     微信实现（多流生命周期与授权，委托三容器）
+│   │   ├── wechat_listener_registry.py # 多流监听容器（每 owner+token 一条 iLink 流）
+│   │   ├── wechat_bind_registry.py     # /bind 等待/裁决/完成中容器
+│   │   ├── wechat_dispatch.py  #     消息编排协调器（单点分发 + 流回收投递）
+│   │   ├── wechat_ilink_client.py #  iLink 协议纯工具集（HTTP/分片/去重/解析）
+│   │   ├── wechat_reply_quota.py #  回复配额影子计数（达上限提醒先行/入站重置）
+│   │   ├── wechat_login.py   #     微信扫码登录状态机（setup_init 共用）
 │   │   └── __init__.py         #     工厂（get_im_adapter，按 IM_PLATFORM 实例化）
 │   ├── services/               #   业务逻辑层
 │   │   ├── request_manager.py  #     权限请求生命周期管理
 │   │   ├── decision_handler.py #     决策处理逻辑
+│   │   ├── command_core.py     #     命令编排核心（解析/继承/通知/定位，平台无关）
 │   │   ├── session_facade.py   #     会话操作网关
 │   │   ├── codex_rule_writer.py #    Codex execpolicy 规则持久化
-│   │   ├── feishu_api.py       #     飞书 OpenAPI 客户端
-│   │   ├── feishu_longpoll.py  #     飞书 WebSocket 事件接收（纯 SDK 封装，事件入口由适配层注入）
 │   │   ├── auto_register.py    #     网关自动注册
 │   │   ├── auth_token.py       #     Token 生成/验证
 │   │   ├── callback_client.py  #     网关→Callback 传输（WS 隧道/HTTP 双通道）
@@ -177,17 +199,22 @@ src/
 │   │   ├── group_maintenance.py #    群聊维护编排（空闲判定/批量解散，平台无关）
 │   │   ├── ws_tunnel_client.py #     WS 隧道客户端
 │   │   ├── ws_registry.py      #     WS 连接管理
+│   │   ├── ws_authorization.py #     WS 注册授权会话编排（发起/续期/完成/终止）
+│   │   ├── cooldown.py         #     授权类消息发送冷却
 │   │   └── card_cache.py       #     卡片状态缓存
 │   ├── stores/                 #   持久化存储层（JsonStore 单例）
 │   │   ├── json_store.py       #     JsonStore 基类（原子 JSON 持久化）
 │   │   ├── binding_store.py    #     owner_id → callback_url 绑定
-│   │   ├── directory_store.py  #     目录权限存储
+│   │   ├── directory_store.py  #     目录使用记录 + 静音状态
 │   │   ├── auth_token_store.py #     AuthToken 存储
 │   │   ├── message_session_store.py # 消息 → session 映射
 │   │   ├── session_chat_store.py #   session → 群聊映射
 │   │   ├── group_chat_store.py #     群聊归属 + seq 存储
 │   │   ├── group_session_store.py #  群聊 → session 映射
-│   │   └── notify_config_store.py #  通知配置存储
+│   │   ├── notify_config_store.py #  通知配置存储
+│   │   ├── agent_version_store.py # Agent CLI 版本号存储
+│   │   ├── wechat_token_store.py #   微信 bot token + owner 存储
+│   │   └── wechat_long_poll_store.py # 微信 Long-Poll 游标与 context_token 存储
 │   ├── utils/                  #   通用工具（stdlib-only，无领域耦合）
 │   │   ├── atomic_json.py      #     原子 JSON 读写
 │   │   ├── ttl_cache.py        #     TTL 缓存
@@ -199,10 +226,15 @@ src/
 │   │   ├── decision.py         #     权限决策模型
 │   │   └── tool_config.py      #     工具配置模型
 │   └── telemetry/              #   遥测（匿名使用统计）
+├── proxy/                      #   本地代理服务
+│   └── vscode_ssh_proxy.py     #     VSCode SSH 反向隧道代理
 ├── shared/                     # 跨语言共享
 │   ├── protocol.md             #   Socket 通信协议规范
-│   └── logging_config.py       #   Python 日志配置
+│   ├── logging.json            #   统一日志配置
+│   ├── logging_config.py       #   Python 日志配置模块
+│   └── ask_question.py         #   AskUserQuestion 解析（平台无关）
 ├── templates/feishu/           # 飞书卡片 JSON 模板
+├── templates/wechat/           # 微信文本模板
 ├── config/tools.json           # 工具元数据配置
 └── start-server.sh             # 后端启动脚本
 ```
@@ -225,10 +257,15 @@ handlers/ ──► utils/      复用通用工具（HTTP/shell/并发等）
 services/ ──► utils/      复用通用工具
 stores/   ──► utils/      复用原子 JSON 等通用工具
 
-platforms/ ──► services/        适配器借用传输层与平台 API 封装（与上两条构成
-                                特许双向环，函数内延迟导入消解 import 环）
+platforms/ ──► services/        适配器借用传输层与注册/授权公共编排（与上两条
+                                构成特许双向环，函数内延迟导入消解 import 环）
+platforms/ ──► stores/          适配器读写平台自有 store（微信 token / 长连接
+                                流）；基类 call_gateway 单机直调端点前查
+                                BindingStore（对齐 HTTP 路由层鉴权前置）
 platforms/ ──► handlers/feishu/ 特许：平台实现把事件 / 授权 / 卡片构建转交
-                                飞书业务模块（组装点角色，微信接入时同构）
+                                飞书业务模块（组装点角色）
+platforms/ ──► handlers/wechat/ 特许：同构——微信注册完成链与事件处理转交
+                                微信业务模块（registration.py / event.py）
 platforms/ 自含 models.py（IMEvent 等契约类型），不依赖顶层 models/
 
 ✗ services/ ──► handlers/     禁止反向引用（既有例外仅 ws_tunnel_client 的
@@ -245,7 +282,7 @@ platforms/ 自含 models.py（IMEvent 等契约类型），不依赖顶层 model
 | 文件 | 行数 | 问题 | 优先级 | 状态 |
 |------|------|------|--------|------|
 | `lib/feishu.sh` | ~~2371~~ 2180 | 混合卡片构建/API 调用/模板/脱敏 | P0 | 待拆（Issue 2） |
-| `services/feishu_api.py` | ~~1536~~ 1638 | 混合 HTTP 客户端/Token 管理/消息发送 | P1 | 待拆（Issue 3） |
+| `platforms/feishu_api.py` | ~~1536~~ 1638 | 混合 HTTP 客户端/Token 管理/消息发送 | P1 | 待拆（Issue 3） |
 | `handlers/register.py` | ~~1279~~ 363 | ~~网关注册(HTTP) + WS 隧道授权 + 授权卡片构建 + 归属验证混合~~ | P1 | ✅ 授权飞书形态已拆出 `feishu/authorization.py`，只留平台无关编排（Issue 12） |
 | `handlers/feishu/authorization.py` | 895 | 授权卡片构建/发送 + HTTP/WS 授权结果 + 管理员通知混合 | P2 | 待评估（Issue 12 后续） |
 | `handlers/callback.py` | ~~1151~~ 1175 | 回调侧所有 `/cb/*` 端点总入口（24 个 handler），决策/目录/会话/静音/通知配置混合 | P1 | 待拆（Issue 13） |
@@ -279,7 +316,7 @@ platforms/ 自含 models.py（IMEvent 等契约类型），不依赖顶层 model
 |------|------|------|
 | **依赖方向** | 只能上层调下层（见 2.2） | 防止循环依赖 |
 | **禁止新增全局单例** | 新代码使用构造函数注入 | 全局状态难以测试和推理 |
-| **跨层通信** | Shell ↔ Python 仅通过 Socket 协议 | 维持语言边界清晰 |
+| **跨层通信** | Shell ↔ Python 经 Socket（权限决策等待）与 HTTP `/cb/*`、`/gw/*`（短请求） | 维持语言边界清晰 |
 | **外部 API** | 所有飞书 API 调用集中在 `feishu_api.py` | 统一错误处理和 Token 管理 |
 
 ### 3.3 配置管理
@@ -354,7 +391,7 @@ platforms/ 自含 models.py（IMEvent 等契约类型），不依赖顶层 model
 ### 耦合
 
 - [ ] 无新增 `get_instance()` 全局单例？
-- [ ] 无跨层直接引用（handler 不直接操作 store）？
+- [ ] 无未经特许的反向引用（services / stores 不引用 handlers；platforms → handlers 仅限 2.2 节特许组装点）？
 - [ ] 飞书 API 调用集中在 `feishu_api.py`？
 
 ### 质量

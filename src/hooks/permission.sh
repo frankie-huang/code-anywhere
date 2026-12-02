@@ -37,12 +37,12 @@ EXIT_HOOK_ERROR=2
 # 配置 (优先级: .env > 环境变量 > 默认值)
 # =============================================================================
 
-# 从 runtime/notify_config.json 读取权限通知延迟（/notify delay 设置），默认 0
+# 从 runtime/notify_config.json 读取权限通知延迟（/notify permission delay 设置），默认 0
 _get_permission_notify_delay() {
     local config_json delay
     config_json=$(get_notify_config)
     if [ -n "$config_json" ]; then
-        delay=$(json_get "$config_json" "permission_delay")
+        delay=$(json_get "$config_json" "permission_delay") || delay=''
         # 非负整数才采用，否则回落到默认值 0
         if [ -n "$delay" ] && [ "$delay" -ge 0 ] 2>/dev/null; then
             echo "$delay"
@@ -68,14 +68,14 @@ TIMESTAMP=$(date "+%Y-%m-%d %H:%M:%S")
 # =============================================================================
 # 解析 JSON（使用 $INPUT 变量，不再从 stdin 读取）
 # =============================================================================
-TOOL_NAME=$(json_get "$INPUT" "tool_name")
+TOOL_NAME=$(json_get "$INPUT" "tool_name") || TOOL_NAME=''
 TOOL_NAME="${TOOL_NAME:-unknown}"
-SESSION_ID=$(json_get "$INPUT" "session_id")
+SESSION_ID=$(json_get "$INPUT" "session_id") || SESSION_ID=''
 SESSION_ID="${SESSION_ID:-unknown}"
-PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$(json_get "$INPUT" "cwd")}"
+PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$(json_get "$INPUT" "cwd")}" || PROJECT_DIR=''
 PROJECT_DIR="${PROJECT_DIR:-$(pwd)}"
-TRANSCRIPT_PATH=$(json_get "$INPUT" "transcript_path")
-TOOL_USE_ID=$(json_get "$INPUT" "tool_use_id")
+TRANSCRIPT_PATH=$(json_get "$INPUT" "transcript_path") || TRANSCRIPT_PATH=''
+TOOL_USE_ID=$(json_get "$INPUT" "tool_use_id") || TOOL_USE_ID=''
 
 log "Tool: $TOOL_NAME, Session: $SESSION_ID, Project: $PROJECT_DIR, ToolUseID: ${TOOL_USE_ID:-N/A}"
 
@@ -431,7 +431,7 @@ run_interactive_mode() {
         if [ "$RESPONSE_SUCCESS" = "true" ]; then
             # 检查是否有 updated_input（AskUserQuestion 回答）
             if [ -n "$RESPONSE_UPDATED_INPUT" ]; then
-                output_decision_with_updated_input "$RESPONSE_BEHAVIOR" "$RESPONSE_UPDATED_INPUT"
+                output_decision_with_updated_input "$RESPONSE_BEHAVIOR" "$RESPONSE_UPDATED_INPUT" "$RESPONSE_UPDATED_PERMISSIONS"
             else
                 output_decision "$RESPONSE_BEHAVIOR" "$RESPONSE_MESSAGE" "$RESPONSE_INTERRUPT" "$RESPONSE_UPDATED_PERMISSIONS"
             fi
@@ -444,8 +444,13 @@ run_interactive_mode() {
     fi
 
     # 非 AskUserQuestion 的其他 permission 请求：发送带交互按钮的权限通知
+    # 发送失败（含卡片未送达但降级文本已发出的场景）时用户无交互渠道，
+    # 等待 socket 决策只会空转到超时，直接回退终端
     log "Sending interactive permission notification"
-    send_permission_notification
+    if ! send_permission_notification; then
+        log "Permission notification send failed, falling back to terminal interaction"
+        exit $EXIT_FALLBACK
+    fi
 
     # 构建请求 JSON
     local request_json
@@ -488,7 +493,19 @@ run_interactive_mode() {
     fi
 
     if [ "$RESPONSE_SUCCESS" = "true" ]; then
-        output_decision "$RESPONSE_BEHAVIOR" "$RESPONSE_MESSAGE" "$RESPONSE_INTERRUPT" "$RESPONSE_UPDATED_PERMISSIONS"
+        # Claude Code ≥2.1.199 起，ExitPlanMode 的 allow 不带 updatedInput 会被 CLI 丢弃（#74256），
+        # 终端会停在方案确认菜单；把收到的 tool_input 原样作为 updatedInput 返回才会被消费
+        # （同款补丁：claude_permission_mcp.py handle_request；codex 路径有降级，不受影响）
+        local exit_plan_input=""
+        if [ "$RESPONSE_BEHAVIOR" = "allow" ] && [ "$TOOL_NAME" = "ExitPlanMode" ]; then
+            exit_plan_input=$(json_get_object "$INPUT" "tool_input")
+            [ "$exit_plan_input" = "{}" ] && exit_plan_input=""
+        fi
+        if [ -n "$exit_plan_input" ]; then
+            output_decision_with_updated_input "$RESPONSE_BEHAVIOR" "$exit_plan_input" "$RESPONSE_UPDATED_PERMISSIONS"
+        else
+            output_decision "$RESPONSE_BEHAVIOR" "$RESPONSE_MESSAGE" "$RESPONSE_INTERRUPT" "$RESPONSE_UPDATED_PERMISSIONS"
+        fi
         vscode_proxy_activate "$PROJECT_DIR"
     else
         log "Callback service returned error, falling back to terminal (card already sent)"
@@ -593,35 +610,36 @@ print(json.dumps(data, ensure_ascii=False))
 }
 
 # =============================================================================
-# 输出带 updatedInput 的决策给 Agent CLI（用于 AskUserQuestion）
+# 输出带 updatedInput 的决策给 Agent CLI
+# （AskUserQuestion 回答透传；ExitPlanMode allow 原样回显规避上游 #74256）
 # =============================================================================
 # 参数:
-#   $1 - behavior         决策行为（allow/deny）
-#   $2 - updated_input    updatedInput JSON 字符串
+#   $1 - behavior              决策行为（allow/deny）
+#   $2 - updated_input         updatedInput JSON 字符串
+#   $3 - updated_permissions   始终允许的规则 JSON 数组，可选，空则不带该字段
 # =============================================================================
 output_decision_with_updated_input() {
     local behavior="$1"
     local updated_input="$2"
+    local updated_permissions="${3:-}"
 
     log "Outputting decision with updatedInput: behavior=$behavior, agent=${AGENT_TYPE:-claude}"
 
-    # Codex 不支持 updatedInput，降级为普通 allow
+    # Codex 不支持 updatedInput，丢弃后仅剩 behavior 可转交，走普通输出；
+    # updatedPermissions 亦 fail closed，一并丢弃
     if [ "${AGENT_TYPE:-}" = "codex" ]; then
-        output_decision "$behavior" "" ""
+        output_decision "$behavior"
         return
     fi
 
-    # Claude: updatedInput 必须在 decision 对象内部（Claude Code 文档要求）
-    # 使用 printf 避免 heredoc 对 updated_input 中 $ 反引号等字符的 shell 展开
-    printf '{
-  "hookSpecificOutput": {
-    "hookEventName": "PermissionRequest",
-    "decision": {
-      "behavior": "%s",
-      "updatedInput": %s
-    }
-  }
-}\n' "$behavior" "$updated_input"
+    # Claude：updatedInput 必须在 decision 对象内部（Claude Code 文档要求）；
+    # 「始终允许」的 updatedPermissions 可与 updatedInput 共存，须一并输出，
+    # 否则 CLI 收不到待持久化的规则（与 output_decision 的始终允许分支同
+    # 语义；MCP 桥以字典补字段天然保留）
+    local perm_json=""
+    [ -n "$updated_permissions" ] && perm_json=", \"updatedPermissions\": $updated_permissions"
+    local decision_json="{\"behavior\": \"$behavior\", \"updatedInput\": $updated_input$perm_json}"
+    printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":%s}}\n' "$decision_json"
 }
 
 # =============================================================================

@@ -11,6 +11,7 @@
 #   extract_codex_response()     - 从 Codex transcript 提取响应
 #   extract_response_from_file() - 单文件提取（格式自动分发 + 重试）
 #   extract_response()           - 提取响应（带 subagents 回退）
+#   supplement_last_message()    - 用 last_assistant_message 补全提取结果
 #
 # 两种使用方式:
 #   1. source 本文件后调用上述函数（hook 流程，由 hook-router 预先加载依赖）
@@ -79,13 +80,16 @@ else
     .[] | select(.type == "item.completed" and .item.type == "agent_message") |
     .item.text | gsub("^\\n+|\\n+$"; "") | select(length > 0)
 ] |
-if length == 0 then null
+# {} 表示格式命中但无内容；null 表示未命中，需回退 Python
+if length == 0 then {}
 else {texts: ., thinking: "", session_id: $sid}
 end
 end
 ' "$transcript_file" 2>/dev/null)
         if [ -n "$result" ] && [ "$result" != "null" ]; then
-            echo "$result"
+            if [ "$result" != "{}" ]; then
+                echo "$result"
+            fi
             return 0
         fi
     fi
@@ -273,6 +277,7 @@ is_codex_transcript() {
 # texts 按 assistant 消息分组，每条 assistant 的文本合并为一个元素。
 # 参数:
 #   $1 - transcript 文件路径
+#   $2 - turn_id (占位，Claude 格式不使用；保持与 extract_codex_response 签名一致)
 # 返回: {"texts":["..."],"thinking":"...","session_id":"xxx"} 或空
 # =============================================================================
 extract_claude_response() {
@@ -504,6 +509,94 @@ extract_response() {
 
     log "No response found in transcript or subagents"
     return 1
+}
+
+# =============================================================================
+# 用 last_assistant_message 补全 response_json 的 texts 数组
+# 参数:
+#   $1 - response_json           extract_response 返回的 JSON（可为空）
+#   $2 - last_assistant_message  Stop 事件提供的最终答复文本（可为空）
+#   $3 - session_id              会话 ID（transcript 无数据时用于构造 fallback）
+# 返回:
+#   更新后的 response_json（stdout），补全失败时返回原值
+# 说明:
+#   Stop hook 后台执行时 transcript 可能尚未写入最终 assistant text，
+#   但中间过程（thinking、早期 text）已落盘。本函数将 last_assistant_message
+#   追加到 texts 末尾（如尚未包含）。transcript 无数据时构造最小 fallback。
+# =============================================================================
+supplement_last_message() {
+    local response_json="$1"
+    local last_msg="$2"
+    local fallback_session_id="${3:-unknown}"
+
+    if [ -z "$last_msg" ]; then
+        echo "$response_json"
+        return 0
+    fi
+
+    if [ -n "$response_json" ] && [ "$response_json" != "null" ]; then
+        # transcript 有数据，追加最终答复（如 texts 末尾不是它）
+        local merged_json=""
+        if [ "$JSON_HAS_JQ" = "true" ]; then
+            # JSON 走 stdin，原始文本走 --rawfile 管道：避开 jq -R -s 的
+            # UTF-8 块边界问题，也不受 argv 的单参数长度限制。
+            merged_json=$(printf '%s' "$response_json" \
+                | jq -c --rawfile raw <(printf '%s' "$last_msg") '
+                    # 幂等比较两侧同以全空白归一化：提取器口径随格式/解析器而异
+                    # （claude-jq 只去换行、python 全空白 strip），与哪个提取器产出 texts
+                    # 无关；归一化仅用于判空与去重，追加保留原文（$raw）
+                    ($raw | gsub("^\\s+|\\s+$"; "")) as $msg |
+                    if $msg == "" then .
+                    elif (.texts | length) == 0 or ((.texts[-1] | gsub("^\\s+|\\s+$"; "")) != $msg) then
+                        .texts += [$raw]
+                    else . end
+                ' 2>/dev/null)
+        elif [ "$JSON_HAS_PYTHON3" = "true" ]; then
+            # 与 jq 相同：JSON 走 stdin，argv 仅传原始文本的管道路径。
+            merged_json=$(printf '%s' "$response_json" | "$PYTHON3" -c "
+import sys, json
+data = json.load(sys.stdin)
+with open(sys.argv[1], encoding='utf-8', newline='') as f:
+    raw = f.read()
+msg = raw.strip()
+# 幂等比较两侧同 strip，与提取器口径无关（理由见 jq 分支注释）；归一化仅用于
+# 判空（纯空白不追加，对齐提取器 select(length > 0)）与去重，追加保留原文（raw）
+if msg and (not data.get('texts') or data['texts'][-1].strip() != msg):
+    data.setdefault('texts', []).append(raw)
+print(json.dumps(data, ensure_ascii=False))
+" <(printf '%s' "$last_msg") 2>/dev/null)
+        fi
+        if [ -n "$merged_json" ] && [ "$merged_json" != "null" ]; then
+            log "Supplemented response with last_assistant_message"
+            echo "$merged_json"
+        else
+            log "Supplement failed (empty parser result), falling back to original response"
+            echo "$response_json"
+        fi
+    else
+        # transcript 无数据，用 last_assistant_message 构造最小 response。
+        # 经解析器序列化而非 json_escape 手工拼接：后者未覆盖 ESC 等控制字符，
+        # 拼出的畸形 JSON 会让下游 build_response_content 解析失败、正文全丢。
+        local result=""
+        if [ "$JSON_HAS_JQ" = "true" ]; then
+            result=$(jq -c -n \
+                --rawfile msg <(printf '%s' "$last_msg") \
+                --arg sid "$fallback_session_id" \
+                '{texts: [$msg], thinking: "", session_id: $sid}' 2>/dev/null)
+        elif [ "$JSON_HAS_PYTHON3" = "true" ]; then
+            result=$(printf '%s' "$last_msg" | "$PYTHON3" -c "
+import json, sys
+print(json.dumps({'texts': [sys.stdin.read()], 'thinking': '',
+                  'session_id': sys.argv[1]}, ensure_ascii=False))
+" "$fallback_session_id" 2>/dev/null)
+        fi
+        if [ -n "$result" ] && [ "$result" != "null" ]; then
+            log "Constructed response from last_assistant_message (transcript unavailable)"
+            echo "$result"
+        else
+            log "Failed to construct response from last_assistant_message (parser unavailable)"
+        fi
+    fi
 }
 
 # =============================================================================

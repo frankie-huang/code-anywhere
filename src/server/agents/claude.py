@@ -18,6 +18,14 @@ logger = logging.getLogger(__name__)
 # MCP 配置
 MCP_TOOL_NAME = "mcp__approver__permission_request"
 
+# --print 模式下原生 PermissionRequest hook 可触发的最低 CLI 版本。
+# 2.1.268 起（上游修复 "PermissionRequest hooks not firing in --print mode"）
+# 原生 hook 与 --permission-prompt-tool 双通道并发——官方竞态语义，先出决策者
+# 生效，双发不可去重，需二选一去通道；本机实测 2.1.267 无双发、2.1.268 出现。
+# 版本号经 AgentVersionStore 读取（探测、解析、刷新均由 store 承担），
+# 详见 docs/design/NATIVE_PERMISSION_HOOK_INVESTIGATION.md
+NATIVE_HOOK_MIN_VERSION = (2, 1, 268)
+
 
 class ClaudeAdapter(AgentAdapter):
     """Claude Code CLI 适配器"""
@@ -89,7 +97,7 @@ class ClaudeAdapter(AgentAdapter):
         cmd_argv = shlex.split(cmd)
 
         session_flag = '--session-id' if session_mode == 'new' else '--resume'
-        mcp_argv = _get_mcp_args(project_dir, session_id)
+        mcp_argv = _get_mcp_args(cmd, project_dir, session_id)
         # -- 分隔符确保 prompt 中的 --flag 不会被 CLI 误解析为参数
         args_argv = ['--print', session_flag, session_id] + mcp_argv + ['--', prompt]
 
@@ -128,22 +136,44 @@ class ClaudeAdapter(AgentAdapter):
 # =============================================
 
 
-def _get_mcp_args(project_dir: str, session_id: str) -> List[str]:
+def _supports_native_permission_hook(claude_cmd: str) -> bool:
+    """判断 CLI 是否可在 --print 模式触发原生 PermissionRequest hook
+
+    版本号读 AgentVersionStore（miss 时 store 同步补探）；store 未初始化
+    或版本未知时返回 False，调用方回退 MCP 桥（保守方向，该通道行为已被
+    长期验证）。
+    """
+    from stores.agent_version_store import AgentVersionStore
+    store = AgentVersionStore.get_instance()
+    if not store:
+        return False
+    version = store.ensure_version(claude_cmd)
+    return version is not None and version >= NATIVE_HOOK_MIN_VERSION
+
+
+def _get_mcp_args(claude_cmd: str, project_dir: str, session_id: str) -> List[str]:
     """获取 MCP 审批相关的命令行参数
 
-    动态构建 MCP 配置 JSON 字符串，不依赖外部配置文件。
-    通过 args 参数将 project_dir 和 session_id 传递给 MCP server。
+    CLI >= 2.1.268 时原生 PermissionRequest hook 已可在 --print 模式触发，
+    不再挂 MCP 桥以避免双通道并发（双卡竞态）；旧版本 CLI 仍依赖
+    --permission-prompt-tool 转发权限请求，保持原有链路。版本号读
+    AgentVersionStore（低频定期探测 + miss 补探，升降级自愈）。
 
     Args:
+        claude_cmd: claude 命令字符串（用于版本查询）
         project_dir: 项目工作目录，传递给 MCP server 用于权限审批上下文
         session_id: Claude 会话 ID，传递给 MCP server 用于权限审批上下文
 
     Returns:
-        MCP 相关参数 argv 列表(未经 shell quote), MCP 脚本缺失时返回空列表
+        MCP 相关参数 argv 列表(未经 shell quote)，CLI >= 2.1.268 或
+        MCP 脚本缺失时返回空列表
     """
-    # 动态定位 MCP 脚本路径（与 handlers/agent.py 同级目录下的 permission_mcp.py）
-    handlers_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'handlers')
-    mcp_script = os.path.join(handlers_dir, "permission_mcp.py")
+    if _supports_native_permission_hook(claude_cmd):
+        logger.info("[mcp] claude >= 2.1.268，原生 PermissionRequest hook 可用，跳过 MCP 桥")
+        return []
+
+    # 动态定位 MCP 脚本路径（与本适配器同目录的 claude_permission_mcp.py）
+    mcp_script = os.path.join(os.path.dirname(__file__), "claude_permission_mcp.py")
 
     if not os.path.exists(mcp_script):
         logger.debug("[mcp] MCP script not found: %s", mcp_script)

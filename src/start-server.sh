@@ -18,15 +18,16 @@
 # =============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-SERVER_DIR="${PROJECT_ROOT}/src/server"
-RUNTIME_DIR="${PROJECT_ROOT}/runtime"
-STATE_FILE="${RUNTIME_DIR}/server.state"
-PID_FILE="${RUNTIME_DIR}/server.pid"  # 旧版兼容，仅读取迁移用
-LOG_DIR="${PROJECT_ROOT}/log"
 
 # 引入配置模块 (优先级: .env > 环境变量 > 默认值)
+# PROJECT_ROOT / RUNTIME_DIR / LOG_DIR 由 core.sh 统一推导（readlink -f 物理路径），
+# 本脚本不自算：is_running 依赖命令行与 PROJECT_ROOT 同形态匹配，逻辑/物理两套
+# 形态并存时（symlink 路径调用）会误判服务未运行
 source "${SCRIPT_DIR}/lib/core.sh"
+
+SERVER_DIR="${PROJECT_ROOT}/src/server"
+STATE_FILE="${RUNTIME_DIR}/server.state"
+PID_FILE="${RUNTIME_DIR}/server.pid"  # 旧版兼容，仅读取迁移用
 
 # 确保目录存在（log/ 供 startup_error.log 重定向使用）
 mkdir -p "$LOG_DIR"
@@ -76,14 +77,17 @@ is_running() {
         return 1
     fi
 
-    # 检查进程是否存在
-    if ps -p "$pid" > /dev/null 2>&1; then
-        return 0
-    else
-        # 状态文件存在但进程不存在，清理
-        _state_clear
-        return 1
-    fi
+    # 检查进程是否存在且归属本目录：目录拷贝会连带 runtime/server.state，
+    # 其中 pid 可能指向其他目录的存活服务，仅凭 pid 存活会误认他人服务
+    # （init 豁免占用检测、stop 误停），命令行含本目录路径才采信
+    local cmd
+    cmd=$(ps -p "$pid" -o command= 2>/dev/null)
+    case "$cmd" in
+        *"${PROJECT_ROOT}/"*) return 0 ;;
+    esac
+    # 状态文件指向他人进程或进程已不存在，清理
+    _state_clear
+    return 1
 }
 
 # 输出服务运行状态（JSON 格式，供其他脚本读取）
@@ -350,7 +354,7 @@ case "${1:-start}" in
         show_status
         ;;
     state)
-        # 正常由 L106 提前退出，此处为兜底
+        # 正常由上方 state 提前退出分支处理，此处为兜底
         show_state
         ;;
     *)

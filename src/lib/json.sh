@@ -71,8 +71,11 @@ json_init() {
 # 用法：json_get "json_string" "field_path"
 # 参数：
 #   json_string  - JSON 字符串
-#   field_path   - 字段路径（支持嵌套，如 "tool_input.command"）
-# 输出：字段值（字符串），如果字段不存在则输出空字符串
+#   field_path   - 字段路径，如 tool_input.command。
+# 输出：字段值的文本，空字符串也是有效值。
+# 退出状态：使用 jq 或 Python 时，读到非 null 值则返回 0。
+#           字段缺失、值为 null 或 JSON 解析失败时，返回非零状态码。
+#           native 使用 grep/sed 尝试读取单层字符串，退出状态不能可靠判断字段是否存在。
 #
 # 示例：
 #   tool_name=$(json_get "$json" "tool_name")
@@ -94,12 +97,13 @@ json_get() {
 
     case "$JSON_PARSER" in
         jq)
-            # jq 解析（最可靠）
-            echo "$json" | jq -r ".$field_path // empty" 2>/dev/null
+            printf '%s' "$json" | jq -ers "select(length == 1) | .[0] | .$field_path"'
+                | select(. != null) | if type == "boolean" then tostring else . end
+            ' 2>/dev/null
             ;;
         python3)
             # Python3 解析（安全处理中间键不存在）
-            echo "$json" | "$PYTHON3" -c "
+            printf '%s' "$json" | "$PYTHON3" -c "
 import sys, json
 d = json.load(sys.stdin)
 parts = sys.argv[1].split('.')
@@ -109,15 +113,14 @@ try:
         if isinstance(result, dict) and part in result:
             result = result[part]
         else:
-            result = ''
-            break
+            sys.exit(1)
     if result is None:
-        result = ''
+        sys.exit(1)
     elif isinstance(result, bool):
         result = 'true' if result else 'false'
     print(str(result))
 except Exception:
-    print('')
+    sys.exit(1)
 " "$field_path" 2>/dev/null
             ;;
         native)
@@ -143,7 +146,8 @@ except Exception:
 # =============================================================================
 # 批量获取多个 JSON 字段值
 # =============================================================================
-# 功能：一次调用获取多个字段值，减少进程启动开销
+# 功能：一次读取多个单行字段值，减少进程启动开销。
+#       可能含换行的字段请用 json_get 单独读取，以免后续字段错位。
 # 用法：json_get_multi "json_string" "field1" "field2" ...
 # 参数：
 #   json_string  - JSON 字符串
@@ -173,18 +177,20 @@ json_get_multi() {
     case "$JSON_PARSER" in
         jq)
             # jq 解析：输出每行一个值
-            local query=""
+            local query="" field
             for field in "${fields[@]}"; do
                 if [ -n "$query" ]; then
                     query="$query, "
                 fi
-                query="$query(.$field // \"\")"
+                query="$query(try (.$field) catch null)"
             done
-            echo "$json" | jq -r "$query" 2>/dev/null
+            printf '%s' "$json" | jq -ers "select(length == 1) | .[0] | ($query)"'
+                | if . == null then "" elif type == "boolean" then tostring else . end
+            ' 2>/dev/null
             ;;
         python3)
             # Python3 解析（一次调用获取所有字段）
-            echo "$json" | "$PYTHON3" -c "
+            printf '%s' "$json" | "$PYTHON3" -c "
 import sys, json
 d = json.load(sys.stdin)
 for f in sys.argv[1:]:
@@ -208,10 +214,13 @@ for f in sys.argv[1:]:
             ;;
         native)
             # native 不支持批量，逐个调用 json_get
-            local field
+            local field value status
             for field in "${fields[@]}"; do
-                json_get "$json" "$field"
+                status=0
+                value=$(json_get "$json" "$field") || status=$?
+                printf '%s\n' "$value" || return 1
             done
+            return "$status"  # 沿用最后一次 json_get 的退出状态
             ;;
         *)
             return 1

@@ -160,8 +160,8 @@ format_skill_call() {
     local skill_name
     local skill_args
 
-    skill_name=$(json_get "$json_input" "tool_input.skill")
-    skill_args=$(json_get "$json_input" "tool_input.args")
+    skill_name=$(json_get "$json_input" "tool_input.skill") || skill_name=''
+    skill_args=$(json_get "$json_input" "tool_input.args") || skill_args=''
 
     if [ -n "$skill_name" ]; then
         if [ -n "$skill_args" ]; then
@@ -312,13 +312,13 @@ extract_tool_detail() {
     EXTRACTED_WRITE_CONTENT_TRUNCATED=""
 
     # 提取描述（通用）
-    EXTRACTED_DESCRIPTION=$(json_get "$json_input" "tool_input.description")
+    EXTRACTED_DESCRIPTION=$(json_get "$json_input" "tool_input.description") || EXTRACTED_DESCRIPTION=''
 
     # 使用统一配置或内置逻辑
     if [ "$USE_EXTERNAL_CONFIG" = "true" ] && [ -n "$field_name" ]; then
         # 检查是否是自定义格式化工具（如 AskUserQuestion）
         local custom_format
-        custom_format=$(_tool_config_get "$tool_name" "custom_format" 2>/dev/null)
+        custom_format=$(_tool_config_get "$tool_name" "custom_format" 2>/dev/null) || custom_format=false
 
         if [ "$custom_format" = "true" ]; then
             # 使用自定义格式化函数
@@ -337,7 +337,7 @@ extract_tool_detail() {
                     ;;
                 "ExitPlanMode")
                     local plan_content
-                    plan_content=$(json_get "$json_input" "tool_input.plan")
+                    plan_content=$(json_get "$json_input" "tool_input.plan") || plan_content=''
                     if [ -n "$plan_content" ]; then
                         EXTRACTED_COMMAND="$plan_content"
                     else
@@ -352,16 +352,15 @@ extract_tool_detail() {
         else
             # 使用外部配置，直接获取命令内容和描述（不使用 tool_format_detail）
             local field_value
-            field_value=$(json_get "$json_input" "tool_input.${field_name}")
-            field_value="${field_value:-}"
+            field_value=$(json_get "$json_input" "tool_input.${field_name}") || field_value=''
 
             # 检查是否需要截断
             local limit_length
-            limit_length=$(_tool_config_get "$tool_name" "limit_length" 2>/dev/null)
+            limit_length=$(_tool_config_get "$tool_name" "limit_length" 2>/dev/null) || limit_length=''
 
             if [ -n "$limit_length" ] && [ "$limit_length" -gt 0 ] 2>/dev/null && [ ${#field_value} -gt "$limit_length" ]; then
                 local suffix
-                suffix=$(_tool_config_get "$tool_name" "truncate_suffix" 2>/dev/null)
+                suffix=$(_tool_config_get "$tool_name" "truncate_suffix" 2>/dev/null) || suffix=''
                 field_value="${field_value:0:$limit_length}${suffix}"
                 EXTRACTED_COMMAND_TRUNCATED="1"
             fi
@@ -383,18 +382,18 @@ extract_tool_detail() {
             # 哨兵技巧：printf x 防止 $() 吞掉尾部换行，%x 去哨兵，%\n 去解析器自带换行
             if [ "$tool_name" = "Edit" ]; then
                 local old_string new_string replace_all
-                old_string=$(json_get "$json_input" "tool_input.old_string"; printf x)
+                old_string=$(json_get "$json_input" "tool_input.old_string" || :; printf x)
                 old_string="${old_string%x}"; old_string="${old_string%$'\n'}"
-                new_string=$(json_get "$json_input" "tool_input.new_string"; printf x)
+                new_string=$(json_get "$json_input" "tool_input.new_string" || :; printf x)
                 new_string="${new_string%x}"; new_string="${new_string%$'\n'}"
-                replace_all=$(json_get "$json_input" "tool_input.replace_all")
+                replace_all=$(json_get "$json_input" "tool_input.replace_all") || replace_all=false
                 format_edit_diff "$old_string" "$new_string" "$replace_all"
             fi
 
             # Write 工具：额外提取 content 用于卡片展示
             if [ "$tool_name" = "Write" ]; then
                 local write_content
-                write_content=$(json_get "$json_input" "tool_input.content"; printf x)
+                write_content=$(json_get "$json_input" "tool_input.content" || :; printf x)
                 write_content="${write_content%x}"; write_content="${write_content%$'\n'}"
                 if [ -n "$write_content" ]; then
                     local max_lines=100
@@ -419,34 +418,31 @@ extract_tool_detail() {
         case "$tool_name" in
             "Bash")
                 local command
-                command=$(json_get "$json_input" "tool_input.command")
-                command="${command:-N/A}"
+                command=$(json_get "$json_input" "tool_input.command") || command=''
                 # 只提取原始值，转义由模板渲染统一处理
-                EXTRACTED_COMMAND="$command"
+                EXTRACTED_COMMAND="${command:-N/A}"
                 ;;
             "Edit")
                 local file_path
-                file_path=$(json_get "$json_input" "tool_input.file_path")
-                file_path="${file_path:-N/A}"
-                EXTRACTED_COMMAND="$file_path"
+                file_path=$(json_get "$json_input" "tool_input.file_path") || file_path=''
+                EXTRACTED_COMMAND="${file_path:-N/A}"
                 # 提取 old_string/new_string 生成差异内容
                 # 哨兵技巧：printf x 防止 $() 吞掉尾部换行，%x 去哨兵，%\n 去解析器自带换行
                 local old_string new_string replace_all
-                old_string=$(json_get "$json_input" "tool_input.old_string"; printf x)
+                old_string=$(json_get "$json_input" "tool_input.old_string" || :; printf x)
                 old_string="${old_string%x}"; old_string="${old_string%$'\n'}"
-                new_string=$(json_get "$json_input" "tool_input.new_string"; printf x)
+                new_string=$(json_get "$json_input" "tool_input.new_string" || :; printf x)
                 new_string="${new_string%x}"; new_string="${new_string%$'\n'}"
-                replace_all=$(json_get "$json_input" "tool_input.replace_all")
+                replace_all=$(json_get "$json_input" "tool_input.replace_all") || replace_all=false
                 format_edit_diff "$old_string" "$new_string" "$replace_all"
                 ;;
             "Write")
                 local file_path
-                file_path=$(json_get "$json_input" "tool_input.file_path")
-                file_path="${file_path:-N/A}"
-                EXTRACTED_COMMAND="$file_path"
+                file_path=$(json_get "$json_input" "tool_input.file_path") || file_path=''
+                EXTRACTED_COMMAND="${file_path:-N/A}"
                 # 提取写入内容
                 local write_content
-                write_content=$(json_get "$json_input" "tool_input.content"; printf x)
+                write_content=$(json_get "$json_input" "tool_input.content" || :; printf x)
                 write_content="${write_content%x}"; write_content="${write_content%$'\n'}"
                 if [ -n "$write_content" ]; then
                     local max_lines=100
@@ -466,9 +462,8 @@ extract_tool_detail() {
                 ;;
             "Read")
                 local file_path
-                file_path=$(json_get "$json_input" "tool_input.file_path")
-                file_path="${file_path:-N/A}"
-                EXTRACTED_COMMAND="$file_path"
+                file_path=$(json_get "$json_input" "tool_input.file_path") || file_path=''
+                EXTRACTED_COMMAND="${file_path:-N/A}"
                 ;;
             "AskUserQuestion")
                 # 格式化 questions 数组为可读文本
@@ -485,7 +480,7 @@ extract_tool_detail() {
                 ;;
             "ExitPlanMode")
                 local plan_content
-                plan_content=$(json_get "$json_input" "tool_input.plan")
+                plan_content=$(json_get "$json_input" "tool_input.plan") || plan_content=''
                 if [ -n "$plan_content" ]; then
                     EXTRACTED_COMMAND="$plan_content"
                 else
@@ -505,6 +500,8 @@ extract_tool_detail() {
 # 功能：获取工具的主要参数（如 Bash 的 command，Edit 的 file_path）
 # 用法：get_tool_value "json_input" "tool_name"
 # 输出：工具的主要参数值
+# 退出状态：已配置参数字段时沿用 json_get 的状态。jq/Python 在字段缺失、为 null 或解析失败时返回非零。
+#           工具未配置参数字段时输出空行并返回 0。
 # =============================================================================
 get_tool_value() {
     local json_input="$1"
@@ -542,7 +539,7 @@ get_tool_rule() {
         case "$tool_name" in
             "Bash")
                 local command
-                command=$(json_get "$json_input" "tool_input.command")
+                command=$(json_get "$json_input" "tool_input.command") || command=''
                 if [ -n "$command" ]; then
                     echo "Bash(${command})"
                 else
@@ -551,7 +548,7 @@ get_tool_rule() {
                 ;;
             "Edit"|"Write"|"Read")
                 local file_path
-                file_path=$(json_get "$json_input" "tool_input.file_path")
+                file_path=$(json_get "$json_input" "tool_input.file_path") || file_path=''
                 if [ -n "$file_path" ]; then
                     echo "${tool_name}(${file_path})"
                 else
@@ -560,7 +557,7 @@ get_tool_rule() {
                 ;;
             "Skill")
                 local skill_name
-                skill_name=$(json_get "$json_input" "tool_input.skill")
+                skill_name=$(json_get "$json_input" "tool_input.skill") || skill_name=''
                 if [ -n "$skill_name" ]; then
                     echo "Skill(${skill_name})"
                 else

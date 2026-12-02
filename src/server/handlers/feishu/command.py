@@ -2,7 +2,6 @@
 Feishu Command - 命令处理函数
 
 处理飞书消息中的各类命令：
-- _parse_command_args: 解析 /new 等命令的 --dir= 和 --cmd= 参数
 - _send_new_session_card: 发送新会话卡片
 - _handle_new_command: /new 命令处理
 - _handle_reply_command: /reply 命令处理
@@ -13,28 +12,37 @@ Feishu Command - 命令处理函数
 - _handle_stop_command: /stop 命令处理
 - _handle_copy_command: /copy 命令处理
 - _handle_users_command: /users 命令处理
+
+命令解析与 /stop /copy 的转发编排（exec_*）在 services/command_core。
 """
 
 import json
 import logging
 import os
-import shlex
 import time
 import uuid
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
+from platforms import get_im_adapter
 from platforms.models import IMEvent
 from utils.concurrency import run_in_background
 from services.session_facade import SessionFacade
 from services.group_maintenance import batch_dissolve_groups, find_idle_group_chats
+from services.command_core import (
+    SESSION_NOT_FOUND_HINT,
+    build_agent_commands_from_binding,
+    exec_copy, exec_stop,
+    parse_command_args,
+    resolve_agent_command_from_binding,
+    resolve_command_with_inheritance,
+    resolve_quoted_session,
+)
 
 from .utils import (
-    _SESSION_NOT_FOUND_HINT,
     _sanitize_user_content, _should_reply_in_thread,
-    _build_agent_commands_from_binding,
-    _resolve_agent_command_from_binding,
 )
 from .message import (
+    _feishu_replier,
     _send_notice_message,
     _build_user_status_card,
     _send_users_status_card,
@@ -44,62 +52,12 @@ from .forward import (
     _forward_new_request,
     _forward_new_request_for_default_dir,
     _forward_attach_request,
-    _forward_stop_request,
-    _forward_copy_request,
     _fetch_recent_dirs_from_callback,
 )
 from .card_session import _build_new_session_card
 from .group import _send_groups_card
 
 logger = logging.getLogger(__name__)
-
-
-def _parse_command_args(args: str) -> Tuple[bool, str, str, str]:
-    """解析指令参数，提取 --dir=、--cmd= 和 prompt
-
-    支持格式（参数顺序不限）：
-    - --dir=/path --cmd=1 prompt
-    - --cmd=opus --dir=/path prompt
-    - --dir=/path prompt
-    - --cmd=opus prompt
-    - prompt（回复模式）
-
-    Args:
-        args: 参数部分（不含指令名）
-
-    Returns:
-        (success, project_dir, cmd_arg, prompt)
-    """
-    args = args.strip()
-    if not args:
-        return True, '', '', ''
-
-    # 检查是否有 --dir= 或 --cmd= 参数
-    has_named_args = args.startswith('--dir=') or args.startswith('--cmd=')
-    if not has_named_args:
-        return True, '', '', args
-
-    try:
-        parts = shlex.split(args, posix=False)
-    except ValueError as e:
-        logger.warning(f"[feishu] Failed to parse command args: {e}")
-        return False, '', '', ''
-
-    project_dir = ''
-    cmd_arg = ''
-    prompt_parts = []
-
-    for part in parts:
-        if part.startswith('--dir='):
-            project_dir = part[6:]
-        elif part.startswith('--cmd='):
-            cmd_arg = part[6:]
-        else:
-            prompt_parts.append(part)
-
-    prompt = ' '.join(prompt_parts)
-    return True, project_dir, cmd_arg, prompt
-
 
 
 def _send_new_session_card(binding: dict, owner_id: str, chat_id: str,
@@ -118,10 +76,8 @@ def _send_new_session_card(binding: dict, owner_id: str, chat_id: str,
         prompt: 用户输入的 prompt（作为 prompt 输入框的默认值）
         agent_command: 预选的 Agent 命令（可选，来自 --cmd 参数）
     """
-    from services.feishu_api import FeishuAPIService
-
-    service = FeishuAPIService.get_instance()
-    if not service or not service.enabled:
+    adapter = get_im_adapter()
+    if not adapter.service_ready():
         logger.error("[feishu] FeishuAPIService not enabled, cannot send new session card")
         return
 
@@ -141,7 +97,7 @@ def _send_new_session_card(binding: dict, owner_id: str, chat_id: str,
         recent_dirs=recent_dirs,
         custom_dir=project_dir or '',
         prompt=prompt,
-        agent_commands=_build_agent_commands_from_binding(binding),
+        agent_commands=build_agent_commands_from_binding(binding),
         agent_command=agent_command,
         default_agent=binding.get('default_agent', 'claude')
     )
@@ -150,13 +106,13 @@ def _send_new_session_card(binding: dict, owner_id: str, chat_id: str,
     card_json = json.dumps(card, ensure_ascii=True, indent=2)
     logger.info(f"[feishu] Dir selector card JSON:\n{card_json}")
 
-    success, sent_message_id = service.reply_or_send_card(
-        json.dumps(card, ensure_ascii=False), chat_id, 'chat_id', message_id, reply_in_thread)
+    success, result = adapter.send_message(
+        'card', card, chat_id, message_id, in_thread=reply_in_thread)
 
     if success:
-        logger.info(f"[feishu] Sent new session card to {chat_id}, card_msg_id={sent_message_id}")
+        logger.info(f"[feishu] Sent new session card to {chat_id}, card_msg_id={result[-1]}")
     else:
-        logger.error(f"[feishu] Failed to send new session card: {sent_message_id}")
+        logger.error(f"[feishu] Failed to send new session card: {result}")
         _send_notice_message(chat_id, "会话卡片发送失败，请稍后重试", message_id)
 
 
@@ -173,7 +129,7 @@ def _handle_new_command(event: IMEvent, args: str, binding: dict):
     sender_id = event.sender_user_id
 
     # 解析指令参数（支持 --dir= 和 --cmd=）
-    success, project_dir, cmd_arg, prompt = _parse_command_args(args)
+    success, project_dir, cmd_arg, prompt = parse_command_args(args)
     if not success:
         run_in_background(_send_notice_message, (chat_id, "参数格式错误，正确格式：`/new --dir=/path/to/project [--cmd=0] prompt`", message_id))
         return
@@ -187,8 +143,7 @@ def _handle_new_command(event: IMEvent, args: str, binding: dict):
     # 从上下文继承 project_dir 和 command（用户未显式指定时）
     # 优先级：--dir/--cmd 参数 > 消息上下文解析到的旧 session > 默认值
     inherited_dir = ''
-    inherited_cmd = ''
-    inherited_agent_type = ''
+    inherit_session_id = ''
     need_inherit = not project_dir or not cmd_arg
 
     if need_inherit:
@@ -197,48 +152,17 @@ def _handle_new_command(event: IMEvent, args: str, binding: dict):
         route_source = route_info.get('source', '')
         if SessionFacade.RouteSource.is_resolved(route_source):
             inherited_dir = route_info.get('project_dir', '')
-            # command 本地路由 store 不存，回源 callback 拿权威值
-            # （/new 低频场景，1 次 RPC 可接受）
+            # command 本地路由 store 不存，回源 callback 拿权威值的
+            # 继承编排在 command_core
             if not cmd_arg:
-                inherited_info = SessionFacade.fetch_session_info(
-                    binding, route_info.get('session_id', ''))
-                inherited_cmd = inherited_info.get('command', '')
-                inherited_agent_type = inherited_info.get('agent_type', '')
+                inherit_session_id = route_info.get('session_id', '')
 
-    # --cmd 参数优先，继承次之，binding 默认命令兜底
-    if cmd_arg:
-        # 用户显式指定 --cmd，从 binding 命令列表解析
-        ok, agent_type, result = _resolve_agent_command_from_binding(binding, cmd_arg)
-        if not ok:
-            run_in_background(_send_notice_message, (chat_id, result, message_id))
-            return
-        command = result
-    elif inherited_cmd:
-        # 继承旧 session 的命令和 agent_type
-        command = inherited_cmd
-        agent_type = inherited_agent_type
-        logger.info(f"[feishu] /new inherited command: {command}, agent_type: {agent_type}")
-    else:
-        # 无 --cmd 无继承命令，使用默认命令（有继承 agent_type 时用该 agent 的默认命令）
-        if inherited_agent_type:
-            agent_commands = _build_agent_commands_from_binding(binding)
-            cmds = agent_commands.get(inherited_agent_type)
-            if cmds:
-                agent_type = inherited_agent_type
-                command = cmds[0]
-            else:
-                # 该 agent 未在 binding 中注册，fallback 到全局默认
-                ok, agent_type, result = _resolve_agent_command_from_binding(binding, '')
-                if not ok:
-                    run_in_background(_send_notice_message, (chat_id, result, message_id))
-                    return
-                command = result
-        else:
-            ok, agent_type, result = _resolve_agent_command_from_binding(binding, '')
-            if not ok:
-                run_in_background(_send_notice_message, (chat_id, result, message_id))
-                return
-            command = result
+    # --cmd 参数优先，继承次之，binding 默认命令兜底（继承编排见 command_core）
+    ok, command, agent_type, cmd_err = resolve_command_with_inheritance(
+        binding, inherit_session_id, cmd_arg)
+    if not ok:
+        run_in_background(_send_notice_message, (chat_id, cmd_err, message_id))
+        return
 
     # --dir 参数优先，继承次之
     if not project_dir and inherited_dir:
@@ -292,7 +216,7 @@ def _handle_reply_command(event: IMEvent, args: str, binding: dict):
         return
 
     # 解析参数
-    success, project_dir, cmd_arg, prompt = _parse_command_args(args)
+    success, project_dir, cmd_arg, prompt = parse_command_args(args)
     if not success:
         run_in_background(_send_notice_message, (chat_id, "参数格式错误，正确格式：`/reply [--cmd=0] prompt`", message_id))
         return
@@ -309,7 +233,7 @@ def _handle_reply_command(event: IMEvent, args: str, binding: dict):
     command = ''
     agent_type = ''
     if cmd_arg:
-        ok, agent_type, result = _resolve_agent_command_from_binding(binding, cmd_arg)
+        ok, agent_type, result = resolve_agent_command_from_binding(binding, cmd_arg)
         if not ok:
             run_in_background(_send_notice_message, (chat_id, result, message_id))
             return
@@ -321,7 +245,7 @@ def _handle_reply_command(event: IMEvent, args: str, binding: dict):
 
     if SessionFacade.RouteSource.is_parent_not_found(route_source):
         run_in_background(_send_notice_message,
-                          (chat_id, _SESSION_NOT_FOUND_HINT + "请重新发起 /new 指令。", message_id))
+                          (chat_id, SESSION_NOT_FOUND_HINT + "请重新发起 /new 指令。", message_id))
         return
 
     if not SessionFacade.RouteSource.is_resolved(route_source):
@@ -514,11 +438,11 @@ def _dissolve_groups(binding: Dict[str, Any], payload: dict,
     # 4) 组合用户反馈
     parts = []
     if dissolved_items:
-        parts.append("已解散 %d 个群聊" % len(dissolved_items))
+        parts.append(f"已解散 {len(dissolved_items)} 个群聊")
     if failed:
-        parts.append("%d 个解散失败（见服务日志）" % len(failed))
+        parts.append(f"{len(failed)} 个解散失败（见服务日志）")
     if skipped_items:
-        parts.append("%d 个外部群聊已跳过" % len(skipped_items))
+        parts.append(f"{len(skipped_items)} 个外部群聊已跳过")
     msg = "，".join(parts) if parts else "没有找到可解散的群聊"
 
     _send_notice_message(chat_id, msg, message_id)
@@ -625,7 +549,11 @@ def _handle_clear_command(event: IMEvent, args: str, binding: dict) -> None:
 
 
 def _handle_stop_command(event: IMEvent, args: str, binding: dict) -> None:
-    """处理 /stop 命令：停止当前执行中的 Agent 进程并清空排队指令"""
+    """处理 /stop 命令：停止当前执行中的 Agent 进程并清空排队指令
+
+    定位（三态 hint）与编排（四态回执文案）均在 command_core，与
+    /mute /unmute 壳同构
+    """
     chat_id = event.chat_id
     message_id = event.message_id
 
@@ -634,24 +562,18 @@ def _handle_stop_command(event: IMEvent, args: str, binding: dict) -> None:
                           (chat_id, "您尚未注册，无法使用此功能", message_id))
         return
 
-    route_info = SessionFacade.resolve_from_message(binding, event)
-    route_source = route_info['source']
-
-    if not SessionFacade.RouteSource.is_resolved(route_source):
-        run_in_background(_send_notice_message,
-                          (chat_id,
-                           "无法确定要停止的会话。请在群聊中使用 /stop，或回复某条会话消息后发送。",
-                           message_id))
-        return
-
-    session_id = route_info['session_id']
-
-    run_in_background(_forward_stop_request,
-                      (binding, session_id, chat_id, message_id))
+    reply = _feishu_replier(chat_id, message_id)
+    session_id = resolve_quoted_session(binding, event, reply)
+    if session_id:
+        exec_stop(binding, session_id, reply)
 
 
 def _handle_copy_command(event: IMEvent, args: str, binding: dict) -> None:
-    """处理 /copy 命令：复制会话最后答复为 markdown 代码块"""
+    """处理 /copy 命令：复制会话最后答复为 markdown 代码块
+
+    定位（三态 hint）与转发错误分支在 command_core；结果消息由
+    callback 侧直发
+    """
     chat_id = event.chat_id
     message_id = event.message_id
 
@@ -660,17 +582,7 @@ def _handle_copy_command(event: IMEvent, args: str, binding: dict) -> None:
                           (chat_id, "您尚未注册，无法使用此功能", message_id))
         return
 
-    route_info = SessionFacade.resolve_from_message(binding, event)
-    route_source = route_info['source']
-
-    if not SessionFacade.RouteSource.is_resolved(route_source):
-        run_in_background(_send_notice_message,
-                          (chat_id,
-                           "无法确定要复制的会话。请在群聊中使用 /copy，或回复某条会话消息后发送。",
-                           message_id))
-        return
-
-    session_id = route_info['session_id']
-
-    run_in_background(_forward_copy_request,
-                      (binding, session_id, chat_id, message_id))
+    reply = _feishu_replier(chat_id, message_id)
+    session_id = resolve_quoted_session(binding, event, reply)
+    if session_id:
+        exec_copy(binding, session_id, chat_id, message_id, reply)

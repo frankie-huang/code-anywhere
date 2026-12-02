@@ -3,6 +3,7 @@
 > 日期：2026-03-15
 > 状态：**已实现**
 > 前置调研：[INTERACTIVE_CLAUDE_SESSION_INVESTIGATION.md](./INTERACTIVE_CLAUDE_SESSION_INVESTIGATION.md)
+> 后续调研：[NATIVE_PERMISSION_HOOK_INVESTIGATION.md](./NATIVE_PERMISSION_HOOK_INVESTIGATION.md)（2026-10-19：CLI 2.1.268 起 `-p` 模式原生 PermissionRequest hook 已可触发，本文档 §1.1「该模式下无法触发审批流程」的前提消失，双发现象与废弃 MCP 桥的迁移评估见该文档）
 
 基于 Claude CLI 原生 `--permission-prompt-tool` 能力，通过 MCP 工具实现非交互式权限审批，对接现有飞书审批系统。
 
@@ -61,10 +62,10 @@ claude --print "prompt" \
 ### 2.2 组件关系
 
 ```
-┌────────────────────┐  stdio   ┌──────────────────┐
-│ Claude CLI          │◄────────►│ approver MCP     │
-│ (claude --print)    │ JSON-RPC │ (permission_mcp) │
-└────────────────────┘          └────────┬─────────┘
+┌────────────────────┐  stdio   ┌─────────────────────────┐
+│ Claude CLI         │◄────────►│ approver MCP            │
+│ (claude --print)   │ JSON-RPC │ (claude_permission_mcp) │
+└────────────────────┘          └────────┬────────────────┘
                                          │ subprocess (stdin/stdout)
                                          │ 从 settings.json 读取 hook 配置
                                          ▼
@@ -291,14 +292,14 @@ for line in proc.stdout:
 
 ### 5.1 MCP Server（新增文件）
 
-`src/server/handlers/permission_mcp.py`（核心逻辑 ~85 行）：
+`src/server/agents/claude_permission_mcp.py`（核心逻辑 ~85 行）：
 
 **设计思路**：MCP server 通过命令行参数接收 `--cwd` 和 `--session-id`，从 settings.json 动态读取 PermissionRequest hook 配置，构造模拟的 hook 事件 JSON 通过 subprocess 调用 hook 脚本，完全复用现有审批流程。此脚本由 `claude.py` 的 `_get_mcp_args()` 动态加载。
 
 **核心流程**：
 
 ```
-启动参数: python3 permission_mcp.py --cwd <project_dir> --session-id <session_id>
+启动参数: python3 claude_permission_mcp.py --cwd <project_dir> --session-id <session_id>
                     │
                     ▼
               main() 循环读取 stdin
@@ -335,7 +336,7 @@ def _get_mcp_args(project_dir: str, session_id: str) -> str:
     import json
 
     # 动态定位 MCP 脚本路径（与 claude.py 同目录）
-    mcp_script = os.path.join(os.path.dirname(__file__), "permission_mcp.py")
+    mcp_script = os.path.join(os.path.dirname(__file__), "claude_permission_mcp.py")
 
     if not os.path.exists(mcp_script):
         return ""
@@ -368,7 +369,7 @@ def _get_mcp_args(project_dir: str, session_id: str) -> str:
 claude --print "重构 auth 模块" \
   --session-id <session_id> \
   --permission-prompt-tool mcp__approver__permission_request \
-  --mcp-config '{"mcpServers":{"approver":{"command":"python3","args":["/path/to/permission_mcp.py","--cwd","/project/dir","--session-id","<session_id>"]}}}'
+  --mcp-config '{"mcpServers":{"approver":{"command":"python3","args":["/path/to/claude_permission_mcp.py","--cwd","/project/dir","--session-id","<session_id>"]}}}'
 
 # 恢复会话
 claude --print "继续补充测试" \
@@ -406,13 +407,13 @@ MCP server 直接调用 `permission.sh`，完全复用现有流程：
 Claude adapter（`src/server/agents/claude.py`）会自动检测 MCP 脚本是否存在：
 
 ```python
-# 检测同目录下的 permission_mcp.py
-mcp_script = os.path.join(os.path.dirname(__file__), "permission_mcp.py")
+# 检测同目录下的 claude_permission_mcp.py
+mcp_script = os.path.join(os.path.dirname(__file__), "claude_permission_mcp.py")
 if os.path.exists(mcp_script):
     # 自动添加 --permission-prompt-tool 和 --mcp-config 参数
 ```
 
-**无需用户手动配置**，只要 `permission_mcp.py` 与 `claude.py` 同目录存在，网关服务调用 `claude --print` 时会自动添加 MCP 审批参数。
+**无需用户手动配置**，只要 `claude_permission_mcp.py` 与 `claude.py` 同目录存在，网关服务调用 `claude --print` 时会自动添加 MCP 审批参数（仅 CLI < 2.1.268：此后版本 `-p` 模式原生 PermissionRequest hook 可用，跳过 MCP 桥以避免双通道竞态）。
 
 ### 7.2 手动使用（可选）
 
@@ -428,7 +429,7 @@ if os.path.exists(mcp_script):
 
 | 组件 | 改动 | 文件 |
 |------|------|------|
-| MCP server | **新增** ~85 行核心逻辑 | `src/server/handlers/permission_mcp.py` |
+| MCP server | **新增** ~85 行核心逻辑 | `src/server/agents/claude_permission_mcp.py` |
 | claude.py | **修改** ~40 行 | `_get_mcp_args(project_dir, session_id)` 动态生成内联 MCP 配置 |
 | permission.sh | **修改** +6 行 | 添加 `MCP_MODE` 检测，跳过延迟 |
 | callback server | **无** | - |

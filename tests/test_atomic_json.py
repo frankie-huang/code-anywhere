@@ -14,7 +14,8 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src', 'server'))
 
-from utils.atomic_json import atomic_load_json, atomic_write_json  # noqa: E402
+from utils.atomic_json import (  # noqa: E402
+    atomic_load_json, atomic_write_json, atomic_write_text)
 
 
 class TestAtomicJson(unittest.TestCase):
@@ -64,6 +65,43 @@ class TestAtomicJson(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(self._list_tmp(), [])
         self.assertFalse(os.path.exists(self._file))
+
+
+class TestAtomicWriteText(unittest.TestCase):
+    """文本版（.env 等非 JSON 文件复用同一原子机制）"""
+
+    def setUp(self):
+        self._tmpdir = tempfile.mkdtemp()
+        self._file = os.path.join(self._tmpdir, 'plain.env')
+
+    def tearDown(self):
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _list_tmp(self):
+        return [n for n in os.listdir(self._tmpdir) if n.endswith('.tmp')]
+
+    def test_text_roundtrip(self):
+        text = 'IM_PLATFORM=wechat\nWECHAT_OWNER_ID=o1\n# 中文注释\n'
+        self.assertTrue(
+            atomic_write_text(self._file, text, self._tmpdir, tag='t'))
+        with open(self._file, encoding='utf-8') as f:
+            self.assertEqual(f.read(), text)
+        self.assertEqual(self._list_tmp(), [])
+
+    def test_load_non_utf8_raises(self):
+        """非 UTF-8 文件上抛 UnicodeDecodeError（不静默返回 default——
+        空 dict 会触发 store 写路径覆盖原数据，宁可崩保数据）"""
+        with open(self._file, 'wb') as f:
+            f.write(b'\xff\xfe{\x00}')
+        with self.assertRaises(UnicodeDecodeError):
+            atomic_load_json(self._file, tag='t')
+
+    def test_json_version_delegates_to_text(self):
+        """atomic_write_json 走 text 实现：格式行为不变"""
+        self.assertTrue(
+            atomic_write_json(self._file, {'b': 2}, self._tmpdir, tag='t'))
+        with open(self._file, encoding='utf-8') as f:
+            self.assertEqual(f.read(), '{\n  "b": 2\n}')
 
 
 if __name__ == '__main__':

@@ -2,11 +2,44 @@
 
 > 分阶段重构计划，每个 Issue 独立可交付，互不阻塞（除标注依赖外）。
 >
-> 创建: 2026-04-03 ｜ 最后更新: 2026-08-29
+> 创建: 2026-04-03 ｜ 最后更新: 2026-09-02
 >
 > 范围说明：IM 平台适配层重构（`platforms/` + Shell `lib/im.sh`，Shell/Python
 > 两阶段）不在本 roadmap 的 Issue 体系内，完成记录见 CHANGELOG
 > （2026-08-09 Shell 层 / 2026-08-29 Python 层）。
+
+## 免授权注册（needs_authorization=False）启用前的 Release Blocker
+
+> 抽象层已铺好免授权直注册路径（2026-09-02），但**在任何平台 adapter
+> 返回 `needs_authorization()=False` 之前，下面两项必须完成**。当前
+> 飞书默认 `True`，新路径不可达。
+
+1. **owner 与凭据的归属验证**：注册请求可声称任意 `owner_id`，而
+   `/cb/check-owner` 反向验证问的是注册方自己提供的 callback URL——
+   恶意 callback 可自答 `is_owner=true`，只能发现诚实 callback 的配置
+   错误。返回 `needs_authorization()=False` 的平台必须在自身登录/注册
+   流程中完成归属验证（如用会话凭据调 IM 平台 API 反查 canonical
+   owner），验证方式取决于平台 API 能力，随具体平台接入设计
+2. **WS 两阶段一致性**：`ws_handler` 的 `auth_ok_ack` 分支在
+   BindingStore 缺失 / `binding_params` 缺失 / `upsert()` 返回 False 时
+   仍执行 `promote_pending()`——客户端已存新 token、网关内存显示认证
+   成功，但 binding 未持久化；且 pending / token / params 是三次独立
+   写入，同 owner 并发直注册时磁盘 binding 与活动连接可能来自不同请求。
+   现为 main 既有问题（飞书走人工授权路径，暴露面小），免授权平台会
+   把它放到核心注册路径上。修法：扩展 `registry.prepare_authorization()`
+   原子写入并淘汰同 owner 其他 pending，仅 `upsert()` 成功后才 promote，
+   失败则通知客户端并断开
+
+WeChat adapter 实现时的其他注意（评审留档，2026-09-02）：
+
+- **网关独立重启恢复**：HTTP Callback 不会因网关重启自动重注册，实现
+  `setup_gateway` 的同时要在网关启动时从持久化的 `BindingStore.get_all()`
+  恢复各 owner 的 IM 连接
+- **幂等与重试**：`setup_gateway` 应幂等、快速返回（已在连接中即跳过），
+  连接的维持与重试由内部连接管理器负责，避免一次初始化异常后 Long-Poll
+  长期缺失
+- **解绑停连**：解绑 / binding 删除时需停止对应 owner 的 IM 客户端，
+  避免残留连接继续收发消息
 
 ## 进度总览
 
@@ -14,7 +47,7 @@
 |-------|------|------|
 | 1 | 拆分 `handlers/feishu.py` | ✅ 已完成（2026-06-16） |
 | 2 | 拆分 `lib/feishu.sh` | ⬜ 待办 |
-| 3 | 拆分 `services/feishu_api.py` | ⬜ 待办 |
+| 3 | 拆分 `platforms/feishu_api.py` | ⬜ 待办 |
 | 4 | DeploymentMode 状态机 | ⬜ 待办 |
 | 5 | RequestManager 职责拆分 | ⬜ 待办 |
 | 6 | Handler 依赖注入 | ⬜ 待办 |
@@ -83,14 +116,14 @@ lib/
 
 ---
 
-### Issue 3: 拆分 `services/feishu_api.py`
+### Issue 3: 拆分 `platforms/feishu_api.py`
 
 **现状**: 混合 HTTP 客户端、Token 生命周期、消息构建与发送、卡片更新。
 
 **目标结构**:
 
 ```
-services/
+platforms/
 ├── feishu_api.py          → 保留: 高层消息 API (send_message, update_card, ≤400 行)
 ├── feishu_http_client.py  → 新建: HTTP 请求 + Token 管理 + 重试
 └── feishu_token.py        → 新建: access_token 缓存与刷新
@@ -209,25 +242,20 @@ services/
 
 ---
 
-### Issue 11: `outbound.py` 迁移到 services 层（解耦建群反向依赖）
+### Issue 11: `outbound.py` 迁移到 services 层
 
-**现状**: `handlers/outbound.py`（callback 侧飞书出站门面：reply 文本/卡片、移除 Typing、建群）概念上是 service——不吃 HTTP `handler`、不处理入站请求，只在 FeishuAPIService 直发与网关转发之间做部署模式抽象。但其 `create_feishu_group` 的单机路径调用了 `handlers.feishu.create_group_chat_and_record`（建群 + 写归属编排，定义在 `handlers/feishu/group.py`）。
+**现状**: `handlers/outbound.py`（IM 出站门面：reply 文本/markdown、「处理中」标记增删、建群；callback 侧业务层与网关侧命令壳共用）概念上是 service——不吃 HTTP `handler`、不处理入站请求，只经 `IMAdapter.cb_*` 做平台与部署模式抽象。
 
-因此它被这条依赖钉在 handlers 层：若直接迁入 services/ 会形成 `services ──► handlers` 反向依赖，违反 ARCHITECTURE 2.2 的强制依赖方向。当前留在 handlers/ 是依赖一致的，但层归属名实不副。
+曾把它钉在 handlers 层的反向依赖已消除：建群的单机路径一度直调 `handlers.feishu.create_group_chat_and_record`，现已随出站统一收口到 adapter 的网关端点表（`platforms/base.py` 的 `call_gateway`），`outbound.py` 只 import `platforms/`——落在 ARCHITECTURE 2.2 的 `services ──► platforms` 与 `platforms ──► handlers/feishu/`（特许）之内。当前只剩层归属名实不副，整体迁移可直接做。
 
-**方案**（分两步，先解依赖再迁移）:
-
-1. 将 `create_group_chat_and_record` 的「建群 + 写群聊归属记录」编排从 `handlers/feishu/group.py` 下沉到 services/（如 `services/group_provision.py`）；`handlers/feishu/group.py` 的 HTTP 端点改为薄封装调该 service
-2. `outbound.py` 的单机路径改依赖该 service，`services → handlers` 反向依赖消除
-3. 整体迁移 `handlers/outbound.py` → `services/outbound.py`，更新调用方（`agent.py` / `callback.py`）的 import 来源
+**方案**: 整体迁移 `handlers/outbound.py` → `services/outbound.py`，更新全部调用方的 import 来源——共 7 个模块：`agent.py`、`callback.py`、`transcript.py`、`feishu/message.py`（函数内延迟导入）、`wechat/answer.py`、`wechat/command.py`、`wechat/event.py`
 
 **验收标准**:
 
-- [ ] `outbound` 不再 import 任何 `handlers.*`，符合 services 层依赖方向
-- [ ] `handlers/feishu/group.py` 的建群 HTTP 端点行为不变（改为调 service）
-- [ ] `agent.py` / `callback.py` 调用方式不变（仅 import 来源由 `handlers.outbound` 变为 `services.outbound`）
+- [ ] `services/outbound.py` 不 import 任何 `handlers.*`（当前已达成，迁移后保持）
+- [ ] 上述 7 个调用方调用方式不变（仅 import 来源由 `handlers.outbound` 变为 `services.outbound`），全仓不再有 `handlers.outbound` 导入
 
-**依赖**: 与 Issue 3（拆分 `feishu_api`）无强依赖；若同期进行，可一并梳理飞书相关 service 的边界
+**依赖**: 与 Issue 3（拆分 `feishu_api`）无强依赖；若同期进行，可一并梳理飞书相关模块的边界
 
 ---
 
@@ -318,3 +346,17 @@ services/
 **原则**: 每个 Issue 独立提交，确保可回滚。Phase 1 剩余 Issue 2/3/12/13 可并行执行。
 
 > **测试优先级上调（2026-06-20）**: 代码量已翻倍且刚完成一连串结构重构（store 抽离、feishu 拆包、utils 重组），核心路径（决策、Socket 协议编解码、JsonStore 持久化）仍缺回归测试网，是当前最大风险敞口。建议把 Issue 9（核心路径单测）提到 Issue 2 之后立即铺设，再继续 Phase 2 的接口改动，让后续重构有测试兜底。
+
+---
+
+## 微信平台（add-wechat-platform）blocker 归属（2026-10-19）
+
+- **注册一致性（原 D4e 前置 change）——已关闭**：未独立立项，随 ca561bc/B 批
+  落地（`claim_ws_winner` 原子认领 + `promote_pending` 锁内强一致 + 撤销
+  墓碑），真机验证全过（见 `docs/design_token_listener_unification.md`）
+- **归属验证（首绑无网关侧反查）——保持开启**：iLink 无 bot_token →
+  canonical user 反查端点；换绑/首绑已由 /bind 挑战门保护（凭据归属由
+  消息裁决），剩余风险仅「首绑抢注占坑」，由部署边界（网关暴露面）承担
+- **typing 指示（原 D5 部分项）——已落地**：`cb_add_typing` 单机实现，
+  微信侧自动消散无需 remove；分离部署首版不提供 `/gw/wechat/typing`
+  （维持原设计裁决）

@@ -17,6 +17,7 @@ from typing import Callable, Optional, Tuple, Dict, Any
 
 from agents import (AgentAdapter, launch_agent, get_agent_adapter,
                     try_queue_fallback)
+from stores.notify_config_store import NotifyConfigStore
 from stores.session_chat_store import SessionChatStore
 from utils.concurrency import run_in_background
 
@@ -138,7 +139,7 @@ def handle_continue_session(data: Dict[str, Any],
     if command and command not in adapter.get_commands():
         available = ', '.join(adapter.get_commands())
         return Response.error(
-            '无效的命令 "%s"，%s 可用命令: %s' % (command, adapter.display_name, available),
+            f'无效的命令 "{command}"，{adapter.display_name} 可用命令: {available}',
             agent_type=adapter.agent_type)
 
     # Command 优先级: 请求指定 > session 记录 > 默认
@@ -157,7 +158,7 @@ def handle_continue_session(data: Dict[str, Any],
                                                         max_size=_QUEUE_MAX_SIZE)
             if not ok:
                 return Response.error(
-                    '指令队列已满（最多 %d 条），请稍后重试' % _QUEUE_MAX_SIZE,
+                    f'指令队列已满（最多 {_QUEUE_MAX_SIZE} 条），请稍后重试',
                     session_id=session_id, agent_type=adapter.agent_type)
             logger.info("[%s-continue] Prompt queued at position %d: %s",
                         adapter.agent_type, position, session_id)
@@ -174,8 +175,9 @@ def handle_continue_session(data: Dict[str, Any],
         # 用户发送了新消息，自动解除静音
         if session_store.unmute_session(session_id) is True and chat_id:
             _send_unmute_notification(chat_id, session_id, message_id)
-        # 飞书发起的 prompt 已在飞书展示，标记跳过
-        session_store.set_skip_next_user_prompt(session_id)
+        # 通知开启时才需要去重，关闭时 hook 会直接跳过。
+        if _is_user_prompt_hook_enabled():
+            session_store.set_skip_next_user_prompt(session_id)
 
         # ── 回调准备与包装：完成后清 PID + 执行队列下一条 ──
         # 斜杠命令检测：从 prompt 解析，匹配 adapter 声明的命令时走框架路径
@@ -282,7 +284,7 @@ def handle_new_session(data: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     if command and command not in adapter.get_commands():
         available = ', '.join(adapter.get_commands())
         return Response.error(
-            '无效的命令 "%s"，%s 可用命令: %s' % (command, adapter.display_name, available),
+            f'无效的命令 "{command}"，{adapter.display_name} 可用命令: {available}',
             agent_type=adapter.agent_type)
 
     actual_cmd = adapter.resolve_command(command)
@@ -321,7 +323,7 @@ def handle_new_session(data: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     # 设置 skip_user_prompt 标志
     # 由调用方通过 skip_user_prompt 字段决定，不再根据 chat_id 是否为空判断
     skip_user_prompt = data.get('skip_user_prompt', True)
-    if skip_user_prompt:
+    if skip_user_prompt and _is_user_prompt_hook_enabled():
         session_store.set_skip_next_user_prompt(session_id)
 
     # ── 回调准备与包装：完成后清 PID + 执行队列下一条 ──
@@ -348,8 +350,13 @@ def handle_new_session(data: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
 
 
 # =============================================
-# 斜杠命令辅助
+# 会话启动辅助
 # =============================================
+
+
+def _is_user_prompt_hook_enabled() -> bool:
+    store = NotifyConfigStore.get_instance()
+    return store is None or store.get_config().get('hook_prompt_enabled') is not False
 
 
 def _resolve_slash_command_callback(adapter: AgentAdapter, prompt: str) -> Optional[Callable]:
@@ -481,7 +488,7 @@ def _send_complete_notification(agent_type: str, chat_id: str, message_id: str,
     except ValueError:
         adapter = get_agent_adapter()
 
-    log_prefix = '[%s]' % adapter.agent_type
+    log_prefix = f'[{adapter.agent_type}]'
 
     # 移除原消息上的 Typing 表情
     remove_typing(chat_id, message_id)

@@ -1,7 +1,7 @@
 """目录相关存储
 
 归属端: Callback 后端
-使用方: callback.py, claude.py
+使用方: callback.py, claude.py, session_chat_store.py
 
 管理工作目录的使用历史和静音状态：
   - 使用历史：记录目录使用频率，用于创建新会话时提供常用目录推荐
@@ -608,11 +608,11 @@ class DirectoryStore(JsonStore):
 
     def _migrate_legacy_file(self) -> None:
         """将旧版 dir_history.json 迁移为 directories.json（一次性）"""
-        legacy_path = os.path.join(self._data_dir, 'dir_history.json')
-        if os.path.exists(legacy_path) and not os.path.exists(self._file_path):
+        legacy_path = os.path.join(self.data_dir, 'dir_history.json')
+        if os.path.exists(legacy_path) and not os.path.exists(self.file_path):
             try:
-                os.rename(legacy_path, self._file_path)
-                logger.info("[directory-store] Migrated %s -> %s", legacy_path, self._file_path)
+                os.rename(legacy_path, self.file_path)
+                logger.info("[directory-store] Migrated %s -> %s", legacy_path, self.file_path)
             except OSError as e:
                 logger.warning("[directory-store] Failed to migrate legacy file: %s", e)
 

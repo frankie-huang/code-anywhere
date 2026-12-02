@@ -110,7 +110,7 @@ ls -l /tmp/claude-permission.sock
 lsof -i :8080 | grep LISTEN
 
 # 查看 HTTP 状态
-curl -s --noproxy '*' -H "X-Auth-Token: $(python3 -c 'import json;print(json.load(open("runtime/auth_token.json"))["auth_token"])')" http://127.0.0.1:8080/status | python3 -m json.tool
+curl -s --noproxy '*' -H "X-Auth-Token: $(python3 -c 'import json;print(json.load(open("runtime/auth_token_feishu.json"))["auth_token"])')" http://127.0.0.1:8080/status | python3 -m json.tool
 ```
 
 3. 触发一个权限请求
@@ -515,7 +515,7 @@ grep "Failed to send Feishu card" log/hook/$(date +%Y-%m)/$(date +%Y-%m-%d).log
 
 ```bash
 # 查看服务状态
-curl -s --noproxy '*' -H "X-Auth-Token: $(python3 -c 'import json;print(json.load(open("runtime/auth_token.json"))["auth_token"])')" http://127.0.0.1:8080/status | python3 -m json.tool
+curl -s --noproxy '*' -H "X-Auth-Token: $(python3 -c 'import json;print(json.load(open("runtime/auth_token_feishu.json"))["auth_token"])')" http://127.0.0.1:8080/status | python3 -m json.tool
 
 # 预期输出包含多个 pending 请求：
 {

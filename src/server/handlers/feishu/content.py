@@ -24,7 +24,8 @@ _AT_PLACEHOLDER_PATTERN = re.compile(r'@_user_\d+\s?')
 # @提及 解析
 # =========================================================================
 
-def build_mention_resolution(mentions: Optional[List[Dict[str, Any]]]) -> Tuple[Dict[str, str], bool]:
+def build_mention_resolution(mentions: Optional[List[Dict[str, Any]]],
+                             bot_open_id: str) -> Tuple[Dict[str, str], bool]:
     """从飞书消息的 mentions 数组构建 @提及 替换表，并判断是否 @bot
 
     遍历 mentions，对每个 key（如 @_user_1）：
@@ -33,6 +34,8 @@ def build_mention_resolution(mentions: Optional[List[Dict[str, Any]]]) -> Tuple[
 
     Args:
         mentions: 飞书消息 event.message.mentions 数组（可能为 None 或空）
+        bot_open_id: 本服务机器人的 open_id，由调用方（parse_event）传入
+            （调用方持有 adapter 实例；漏传会让 @bot 静默不识别，故必传）
 
     Returns:
         (resolution, is_at_bot):
@@ -43,12 +46,6 @@ def build_mention_resolution(mentions: Optional[List[Dict[str, Any]]]) -> Tuple[
         return {}, False
 
     from config import FEISHU_APP_ID
-    from services.feishu_api import FeishuAPIService
-
-    bot_open_id = ''
-    service = FeishuAPIService.get_instance()
-    if service:
-        bot_open_id = service.bot_open_id or ''
 
     resolution: Dict[str, str] = {}
     is_at_bot = False
@@ -86,9 +83,9 @@ def build_mention_resolution(mentions: Optional[List[Dict[str, Any]]]) -> Tuple[
             mention_id = m.get('id', {})
             uid = mention_id.get('user_id', '') if isinstance(mention_id, dict) else ''
             if name and uid:
-                resolution[key] = '@%s(%s)' % (name, uid)
+                resolution[key] = f'@{name}({uid})'
             elif name:
-                resolution[key] = '@%s' % name
+                resolution[key] = f'@{name}'
             else:
                 resolution[key] = key
 
@@ -187,7 +184,7 @@ def _extract_post_text(content_obj: Dict[str, Any],
                 if mention_resolution and at_key in mention_resolution:
                     label = mention_resolution[at_key]
                 else:
-                    label = '@%s' % elem.get('user_name', '') if elem.get('user_name') else ''
+                    label = f"@{elem.get('user_name', '')}" if elem.get('user_name') else ''
                 if label:
                     para_parts.append(label)
             # img/media/emotion/hr 等无文本内容，不提取

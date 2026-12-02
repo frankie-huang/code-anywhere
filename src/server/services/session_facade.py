@@ -254,7 +254,7 @@ class SessionFacade:
         Args:
             binding: 绑定信息字典
             session_id: 会话 ID
-            message_id: 飞书消息 ID
+            message_id: 消息 ID
 
         Returns:
             是否设置成功
@@ -279,6 +279,37 @@ class SessionFacade:
         except Exception as e:
             logger.error("[session-facade] set_last_message_id error: %s", e)
             return False
+
+    @classmethod
+    def get_last_message_id(cls, binding: Dict[str, Any],
+                            session_id: str) -> str:
+        """通过 callback 查询 session 的 last_message_id
+
+        Args:
+            binding: 绑定信息字典
+            session_id: 会话 ID
+
+        Returns:
+            last_message_id，session 无锚点或查询失败返回空字符串
+        """
+        if not session_id:
+            return ''
+        try:
+            # 短超时：调用方（/gw/feishu/send 的 reply_to fallback）与发送共享
+            # 外层 Shell 的 10s curl 预算，本查询用默认 10s 会把预算耗尽——
+            # 外层误判发送失败而网关实际已发出。查不到就置空兜底普通发送，
+            # 2 秒足够（网关→callback 通常同机房一次往返）
+            resp = forward_via_ws_or_http(binding, '/cb/session/get-last-message-id', {
+                'session_id': session_id,
+            }, timeout=2)
+            if resp is None:
+                logger.warning("[session-facade] get_last_message_id: no response, session=%s",
+                               session_id)
+                return ''
+            return resp.get('last_message_id', '') or ''
+        except Exception as e:
+            logger.error("[session-facade] get_last_message_id error: %s", e)
+            return ''
 
     @classmethod
     def invalidate_chats(cls, binding: Dict[str, Any],

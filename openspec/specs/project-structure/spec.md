@@ -2,9 +2,7 @@
 
 ## Purpose
 定义 code-anywhere 项目的目录结构组织规范，确保跨语言组件（Shell 和 Python）的代码组织清晰、易于维护。
-
 ## Requirements
-
 ### Requirement: 根目录简洁性
 根目录 SHALL 只保留入口级文件、必要的配置文件和顶级目录。
 
@@ -155,6 +153,22 @@ Socket 通信协议 MUST 有明确的文档说明。
 - Given `src/lib/socket.sh` 中的协议实现代码
 - When 查看代码注释
 - Then 注释中引用 `src/shared/protocol.md` 作为协议规范
+
+### Requirement: 微信平台文件结构
+
+微信平台相关文件 SHALL 按平台归位：协议与适配在
+`src/server/platforms/`（`wechat_adapter.py`、`wechat_ilink_client.py`、
+`wechat_login.py`）、网关侧入口在 `src/server/handlers/wechat/`、存储在
+`src/server/stores/`（wechat_long_poll_store / wechat_token_store，均继承
+JsonStore 落 runtime/；消息路由复用主线 MessageSessionStore）、文本模板在
+`src/templates/wechat/`、Shell 实现在 `src/lib/wechat.sh` 并经 `im.sh` 按
+`IM_PLATFORM` 分发。
+
+#### Scenario: 平台文件定位
+
+- **WHEN** 开发者需要修改微信发送逻辑
+- **THEN** 在 `platforms/wechat_ilink_client.py` 与 `lib/wechat.sh` 找到实现，
+  与飞书实现（`platforms/feishu_adapter.py`、`lib/feishu.sh`）对称
 
 ## 目录结构参考
 

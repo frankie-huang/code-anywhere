@@ -1,0 +1,3 @@
+✅ {{agent_display_name}} 处理完成 `[{{session_id}}]`
+
+{{response}}

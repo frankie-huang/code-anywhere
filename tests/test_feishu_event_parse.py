@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src', 'server'))
 sys.path.insert(0, os.path.join(ROOT, 'src', 'shared'))
 
-from handlers.feishu import _parse_command  # noqa: E402
+from services.command_core import parse_command_name  # noqa: E402
 from handlers.feishu.content import (build_mention_resolution,  # noqa: E402
                                      extract_message_text)
 from platforms.feishu_adapter import FeishuAdapter  # noqa: E402
@@ -130,27 +130,27 @@ CARD_ACTION = {
 
 
 class _FakeService(object):
-    """FeishuAPIService 替身，只提供 bot_open_id"""
+    """FeishuAPIService 替身，只提供 bot_open_id（adapter 经 enabled 判可用）"""
 
     def __init__(self, bot_open_id=''):
+        self.enabled = True
         self.bot_open_id = bot_open_id
 
 
 def _patch_bot(bot_open_id=BOT_OPEN_ID, app_id=''):
-    """让 build_mention_resolution 看到指定的 bot 身份"""
+    """让 parse_event 路径的 adapter 取到指定的 bot 身份与 FEISHU_APP_ID"""
     return mock.patch.multiple(
-        'services.feishu_api.FeishuAPIService',
+        'platforms.feishu_api.FeishuAPIService',
         get_instance=mock.MagicMock(return_value=_FakeService(bot_open_id)),
     ), mock.patch('config.FEISHU_APP_ID', app_id)
 
 
 class TestBuildMentionResolution(unittest.TestCase):
-    """@提及 替换表构建 + 是否 @bot 判定"""
+    """@提及 替换表构建 + 是否 @bot 判定（bot 身份由调用方传入，不取全局工厂）"""
 
     def _resolve(self, mentions, bot_open_id=BOT_OPEN_ID, app_id=''):
-        p_service, p_app = _patch_bot(bot_open_id, app_id)
-        with p_service, p_app:
-            return build_mention_resolution(mentions)
+        with mock.patch('config.FEISHU_APP_ID', app_id):
+            return build_mention_resolution(mentions, bot_open_id)
 
     def test_none_mentions(self):
         self.assertEqual(self._resolve(None), ({}, False))
@@ -313,20 +313,20 @@ class TestParseCommand(unittest.TestCase):
     """斜杠命令解析（纯字符串处理，与 IM 平台无关）"""
 
     def test_plain_text_not_command(self):
-        self.assertEqual(_parse_command('hello'), (False, '', ''))
+        self.assertEqual(parse_command_name('hello'), (False, '', ''))
 
     def test_command_without_args(self):
-        self.assertEqual(_parse_command('/new'), (True, 'new', ''))
+        self.assertEqual(parse_command_name('/new'), (True, 'new', ''))
 
     def test_command_with_args(self):
-        self.assertEqual(_parse_command('/new --dir=/tmp hello'),
+        self.assertEqual(parse_command_name('/new --dir=/tmp hello'),
                          (True, 'new', '--dir=/tmp hello'))
 
     def test_command_leading_space(self):
-        self.assertEqual(_parse_command('  /clear'), (True, 'clear', ''))
+        self.assertEqual(parse_command_name('  /clear'), (True, 'clear', ''))
 
     def test_empty_text(self):
-        self.assertEqual(_parse_command(''), (False, '', ''))
+        self.assertEqual(parse_command_name(''), (False, '', ''))
 
 
 class TestParseEvent(unittest.TestCase):
@@ -339,6 +339,22 @@ class TestParseEvent(unittest.TestCase):
         p_service, p_app = _patch_bot(bot_open_id, app_id)
         with p_service, p_app:
             return self.adapter.parse_event(raw)
+
+    def test_bot_identity_not_fetched_when_no_mentions(self):
+        """无 mentions 的消息（TEXT_P2P，占绝大多数）不触碰 bot 身份——
+        它懒加载且失败不缓存，eager 求值会让每条消息付一次 HTTP"""
+        with mock.patch.object(self.adapter, 'get_bot_open_id',
+                               return_value='ou_bot') as ident:
+            self.adapter.parse_event(TEXT_P2P)
+        ident.assert_not_called()
+
+    def test_at_bot_identity_from_parsing_adapter(self):
+        """@bot 判定取解析事件的 adapter 实例身份（self.get_bot_open_id），
+        不由 content 层另取——只 patch 实例方法、不 mock service 即可识别"""
+        with mock.patch.object(self.adapter, 'get_bot_open_id', return_value=BOT_OPEN_ID), \
+             mock.patch('config.FEISHU_APP_ID', ''):
+            event = self.adapter.parse_event(TEXT_GROUP_AT_BOT)
+        self.assertTrue(event.is_at_bot)
 
     # === 消息事件 ===
 
@@ -516,13 +532,14 @@ class TestParseEventEquivalence(unittest.TestCase):
         self.adapter = FeishuAdapter()
 
     @staticmethod
-    def _original_extract(data):
+    def _original_extract(data, bot_open_id=BOT_OPEN_ID):
         """收口前的字段提取逻辑（逐行复刻，勿改为调用新实现）"""
         event = data.get('event', {})
         message = event.get('message', {})
         sender_id_obj = event.get('sender', {}).get('sender_id', {})
 
-        mention_resolution, is_at_bot = build_mention_resolution(message.get('mentions'))
+        mention_resolution, is_at_bot = build_mention_resolution(
+            message.get('mentions'), bot_open_id)
         text = extract_message_text(message.get('message_type', ''),
                                     message.get('content', '{}'), mention_resolution)
         sender_id = sender_id_obj.get('open_id', '')

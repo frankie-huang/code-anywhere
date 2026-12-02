@@ -344,7 +344,7 @@ def prepend_env_overrides(session_id: str, cmd_str: str,
 
     for k in sorted(inject_env):
         v = '***' if redact else inject_env[k]
-        parts.append('%s=%s' % (k, shlex.quote(v)))
+        parts.append(f'{k}={shlex.quote(v)}')
 
     return ' '.join(parts) + ' ' + cmd_str
 
@@ -497,7 +497,7 @@ def launch_agent(adapter: AgentAdapter, session_id: str, project_dir: str, promp
     from utils.shell import build_shell_cmd
 
     agent_type = adapter.agent_type
-    log_prefix = '[%s-%s]' % (agent_type, 'new' if session_mode == 'new' else 'continue')
+    log_prefix = f"[{agent_type}-{'new' if session_mode == 'new' else 'continue'}]"
 
     # ── 1. 构建命令 ──
     shell = get_shell()
@@ -532,6 +532,11 @@ def launch_agent(adapter: AgentAdapter, session_id: str, project_dir: str, promp
     # 注入 prompt 发送者 user_id：stop 卡片优先 at 这个用户（协作模式下定位提问者）
     if sender_id:
         env['CODE_ANYWHERE_SENDER_ID'] = sender_id
+    # 注入会话归属标记（= 本服务部署根，见 config.PROJECT_ROOT）：
+    # 多服务并存或目录拷贝时 hook-router 据此跳过非本服务发起的
+    # 会话（防消息串台）；手动终端会话无此标记，hook 保持原有行为
+    from config import PROJECT_ROOT
+    env['CODE_ANYWHERE_SERVER_ID'] = PROJECT_ROOT
     try:
         proc = subprocess.Popen(
             cmd,
@@ -804,7 +809,7 @@ def _check_and_monitor(proc: subprocess.Popen, agent_type: str,
         (success, pid, response): 成功且进程仍在运行时 pid > 0，否则为 0
     """
     from utils.concurrency import run_in_background
-    log_prefix = '[%s]' % agent_type
+    log_prefix = f'[{agent_type}]'
 
     # 等待进程退出或超时
     # 不使用 communicate() 以避免超时时已消费的 pipe 数据丢失，
@@ -883,7 +888,7 @@ def _monitor_startup(proc: subprocess.Popen, agent_type: str,
         on_complete: 成功完成回调
         on_error: 错误通知回调
     """
-    log_prefix = '[%s]' % agent_type
+    log_prefix = f'[{agent_type}]'
     stdout_content = ''
     stderr_content = ''
 

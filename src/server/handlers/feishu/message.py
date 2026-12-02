@@ -4,8 +4,9 @@ Feishu Message - 消息发送与通知
 提供飞书消息发送、通知、帮助卡片、用户状态卡片等功能：
 - _send_session_result_notification: 会话结果通知
 - _send_error_notification: 错误通知
-- _send_text_message: 文本消息发送
-- _send_notice_message: 通知消息
+- _send_text_message: 文本消息发送（消息正文类内容，纯文本）
+- _send_notice_message: 命令 hint/回执通知（markdown 卡片渲染，失败降级文本）
+- _feishu_replier: 命令核心回执器工厂（闭包包 _send_notice_message）
 - _add_typing_reaction: typing 表情
 - _send_help_card: 帮助卡片
 - _build_creating_session_card: 创建中卡片
@@ -13,10 +14,11 @@ Feishu Message - 消息发送与通知
 - _send_users_status_card: 发送用户状态卡片
 """
 
-import json
 import logging
 import time
 from typing import Any, Dict, Optional, Tuple
+
+from platforms import get_im_adapter
 
 from .utils import (
     _sanitize_user_content, _truncate_path,
@@ -30,12 +32,11 @@ logger = logging.getLogger(__name__)
 # 消息发送
 # =============================================================================
 
-def _send_text_message(service, chat_id: str, text: str, reply_to: Optional[str] = None,
+def _send_text_message(chat_id: str, text: str, reply_to: Optional[str] = None,
                        reply_in_thread: bool = False) -> Tuple[bool, str]:
-    """发送文本消息
+    """发送文本消息（经 adapter 原语 send_message）
 
     Args:
-        service: FeishuAPIService 实例
         chat_id: 群聊 ID
         text: 消息内容
         reply_to: 要回复的消息 ID（可选），设置后使用回复 API，失败时降级为按 chat_id 发送
@@ -45,33 +46,50 @@ def _send_text_message(service, chat_id: str, text: str, reply_to: Optional[str]
         (success, message_id): 成功时返回 (True, message_id)，失败时返回 (False, '')
     """
     try:
-        success, message_id = service.reply_or_send_text(
-            text, chat_id, 'chat_id', reply_to, reply_in_thread)
-
+        success, result = get_im_adapter().send_message(
+            'text', text, chat_id, reply_to or '', in_thread=reply_in_thread)
         if success:
+            message_id = result[-1]   # 取末片为代表
             logger.info(f"[feishu] Sent notification to {chat_id}: {_sanitize_user_content(text)}, reply_to={reply_to if reply_to else ''}")
             return True, message_id
-        else:
-            logger.error(f"[feishu] Failed to send notification: {message_id}")
-            return False, ''
+        logger.error(f"[feishu] Failed to send notification: {result}")
+        return False, ''
     except Exception as e:
         logger.error(f"[feishu] Error sending notification: {e}")
         return False, ''
 
 
 def _send_notice_message(chat_id: str, text: str, reply_to: Optional[str] = None):
-    """发送通知消息（后台线程调用）
+    """发送通知消息（markdown 卡片渲染，后台线程调用安全）
+
+    命令 hint 与回执文案按 markdown 书写（反引号代码标记、列表），经
+    卡片通道渲染。消息正文类内容（Agent 输出，任意字符）不走本函数，
+    仍用 _send_text_message 纯文本直发。
 
     Args:
         chat_id: 群聊 ID
-        text: 消息内容
+        text: 消息内容（markdown 文案）
         reply_to: 要回复的消息 ID（可选）
     """
-    from services.feishu_api import FeishuAPIService
+    from handlers.outbound import reply_markdown, reply_text
 
-    service = FeishuAPIService.get_instance()
-    if service and service.enabled:
-        _send_text_message(service, chat_id, text, reply_to=reply_to)
+    ok, result = reply_markdown(text, chat_id, reply_to or '')
+    if not ok:
+        logger.warning(f"[feishu] Markdown notification failed, fallback to text: {result}")
+        # 卡片发送失败时降级文本发送（失败含拒收/网络/token 等；
+        # 单机直发/分离经网关代发均可达）
+        text_ok, text_result = reply_text(text, chat_id, reply_to or '')
+        if not text_ok:
+            logger.error(f"[feishu] Failed to send fallback text notification: {text_result}")
+
+
+def _feishu_replier(chat_id: str, message_id: str):
+    """飞书壳的命令回执器（markdown 卡片，经 _send_notice_message；
+    命令核心经此回复，后台线程调用安全）"""
+    def _reply(text: str) -> None:
+        _send_notice_message(chat_id, text, message_id)
+
+    return _reply
 
 
 # =============================================================================
@@ -99,12 +117,11 @@ def _send_session_result_notification(chat_id: str, response: dict, project_dir:
         binding: 绑定信息字典（包含 callback_url、auth_token、_owner_id，用于跨网络调用）
         add_typing: 是否给通知消息添加 Typing 表情（后续消息不在当前聊天时应为 False）
     """
-    from services.feishu_api import FeishuAPIService
     from stores.message_session_store import MessageSessionStore
     from agents import get_agent_display_name
 
-    service = FeishuAPIService.get_instance()
-    if not service or not service.enabled:
+    adapter = get_im_adapter()
+    if not adapter.service_ready():
         logger.error("[feishu] FeishuAPIService not enabled, skipping notification")
         return
 
@@ -132,16 +149,16 @@ def _send_session_result_notification(chat_id: str, response: dict, project_dir:
                 message += f"\n🔧 命令: `{command}`"
             if session_id:
                 message += f"\n🔑 Session: `{session_id}`"
-            success, sent_message_id = _send_text_message(service, chat_id, message, reply_to=reply_to,
+            success, sent_message_id = _send_text_message(chat_id, message, reply_to=reply_to,
                                                           reply_in_thread=reply_in_thread)
             # 给发出的通知消息添加 Typing 表情，表示正在处理中
             if success and sent_message_id and add_typing:
-                service.add_reaction(sent_message_id, 'Typing')
+                adapter.add_typing(message_id=sent_message_id)
         else:
             # 继续会话 - 用表情回应代替文本通知，更轻量避免刷屏
             # 继续会话始终在同一聊天中，不存在消息跨聊天的问题，无需 add_typing 控制
             if reply_to:
-                reaction_ok, _ = service.add_reaction(reply_to, 'Typing')
+                reaction_ok, _ = adapter.add_typing(message_id=reply_to)
                 if reaction_ok:
                     logger.info(f"[feishu] Added 'Typing' reaction to message {reply_to}")
                     # 将用户发送的消息作为 last_message_id，维护链式回复
@@ -153,13 +170,13 @@ def _send_session_result_notification(chat_id: str, response: dict, project_dir:
             # 表情回应失败或无 reply_to 时，回退为文本消息
             if not success:
                 message = f"⏳ {agent_display} 正在处理您的问题，请稍候..."
-                success, sent_message_id = _send_text_message(service, chat_id, message, reply_to=reply_to,
+                success, sent_message_id = _send_text_message(chat_id, message, reply_to=reply_to,
                                                               reply_in_thread=reply_in_thread)
 
     elif status == 'queued':
         position = response.get('queue_position', 0)
-        message = "⏳ 指令已排队（第 %d 位），前序任务结束后自动执行" % position
-        success, sent_message_id = _send_text_message(service, chat_id, message, reply_to=reply_to,
+        message = f"⏳ 指令已排队（第 {position} 位），前序任务结束后自动执行"
+        success, sent_message_id = _send_text_message(chat_id, message, reply_to=reply_to,
                                                       reply_in_thread=reply_in_thread)
         # 排队通知是临时状态消息，不应作为链式回复锚点，
         # 否则正在执行的指令完成时会错误地回复到排队通知上
@@ -173,7 +190,7 @@ def _send_session_result_notification(chat_id: str, response: dict, project_dir:
         # 快速完成
         output = response.get('output', '')
         message = f"✅ {agent_display} 已完成: {_sanitize_user_content(output, 50)}" if output else f"✅ {agent_display} 已完成"
-        success, sent_message_id = _send_text_message(service, chat_id, message, reply_to=reply_to,
+        success, sent_message_id = _send_text_message(chat_id, message, reply_to=reply_to,
                                                       reply_in_thread=reply_in_thread)
 
     elif error:
@@ -219,11 +236,8 @@ def _send_error_notification(chat_id: str, error_msg: str, reply_to: Optional[st
         project_dir: 项目目录（可选，用于保存消息映射）
         reply_in_thread: 是否收进话题详情
     """
-    from services.feishu_api import FeishuAPIService
-
-    service = FeishuAPIService.get_instance()
-    if service and service.enabled:
-        success, sent_message_id = _send_text_message(service, chat_id, f"⚠️ {error_msg}", reply_to=reply_to,
+    if get_im_adapter().service_ready():
+        success, sent_message_id = _send_text_message(chat_id, f"⚠️ {error_msg}", reply_to=reply_to,
                                                       reply_in_thread=reply_in_thread)
 
         # 保存错误通知消息到 MessageSessionStore
@@ -243,10 +257,7 @@ def _add_typing_reaction(card_message_id: str):
     """
     if not card_message_id:
         return
-    from services.feishu_api import FeishuAPIService
-    service = FeishuAPIService.get_instance()
-    if service and service.enabled:
-        service.add_reaction(card_message_id, 'Typing')
+    get_im_adapter().add_typing(message_id=card_message_id)
 
 
 # =============================================================================
@@ -264,11 +275,10 @@ def _send_help_card(binding: Optional[Dict[str, Any]], chat_id: str,
         slash_help_dict: Agent 斜杠命令帮助字典（格式同 _slash_commands_as_help_dict() 返回值）。必填。
         hint: 卡片顶部提示文案（如"未知指令"或"请通过指令使用"等），无提示时省略。
     """
-    from services.feishu_api import FeishuAPIService
     from config import FEISHU_OWNER_ID as gateway_owner_id
 
-    service = FeishuAPIService.get_instance()
-    if not service or not service.enabled:
+    adapter = get_im_adapter()
+    if not adapter.service_ready():
         logger.error("[feishu] Failed to send help card: FeishuAPIService not available")
         return
 
@@ -369,11 +379,10 @@ def _send_help_card(binding: Optional[Dict[str, Any]], chat_id: str,
         }
     }
 
-    card_json = json.dumps(card, ensure_ascii=False)
-    success, _ = service.reply_or_send_card(card_json, chat_id, 'chat_id', reply_to)
+    success, _ = adapter.send_message('card', card, chat_id, reply_to)
 
     if not success:
-        logger.error("[feishu] Failed to send help card, fallback to text")
+        logger.error("[feishu] Failed to send help card, fallback to notice")
         _send_notice_message(chat_id, "帮助卡片发送失败，请使用 `/help` 或发送未知指令重试", reply_to)
 
 
@@ -555,16 +564,13 @@ def _send_users_status_card(chat_id: str, card: dict, reply_to: str):
         card: 卡片 JSON 结构
         reply_to: 要回复的消息 ID
     """
-    from services.feishu_api import FeishuAPIService
-
-    service = FeishuAPIService.get_instance()
-    if not service or not service.enabled:
+    adapter = get_im_adapter()
+    if not adapter.service_ready():
         logger.error("[feishu] Feishu API service not available, cannot send user status card")
         return
 
-    card_json = json.dumps(card, ensure_ascii=False)
-    success, _ = service.reply_or_send_card(card_json, chat_id, 'chat_id', reply_to)
+    success, _ = adapter.send_message('card', card, chat_id, reply_to)
 
     if not success:
-        logger.error("[feishu] Failed to send user status card, fallback to text")
+        logger.error("[feishu] Failed to send user status card, fallback to notice")
         _send_notice_message(chat_id, "用户状态卡片发送失败，请稍后重试", reply_to)

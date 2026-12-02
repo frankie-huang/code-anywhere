@@ -171,7 +171,7 @@ def setup_logging(component: str, logger: Optional[logging.Logger] = None, conso
     log_dir = os.path.join(project_root, config.get("log_dir_relative", "log"))
     os.makedirs(log_dir, exist_ok=True)
     file_patterns = config.get("file_patterns", {})
-    pattern = file_patterns.get(component, "{component}/{{month}}/{{date}}.log".format(component=component))
+    pattern = file_patterns.get(component, f"{component}/{{month}}/{{date}}.log")
     file_handler = DailyRotatingFileHandler(
         log_dir, pattern,
         month_format=config.get("month_format", "%Y-%m"),

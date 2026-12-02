@@ -1,24 +1,27 @@
 """飞书 IM 平台适配器（Server 端）
 
 把 IMAdapter 定义的平台无关行为映射到飞书具体实现：
-    - OpenAPI 服务 → services/feishu_api.py 的 FeishuAPIService
-    - 长连接 → services/feishu_longpoll.py
+    - OpenAPI 服务 → platforms/feishu_api.py 的 FeishuAPIService
+    - 长连接 → platforms/feishu_longpoll.py
 
-当前实现生命周期方法（initialize_runtime / shutdown_runtime / get_owner_id /
-platform_name）、Callback 侧出站（cb_*）、注册授权、入站事件解析（parse_event）
-与 GroupCapable 的群聊动作；卡片构建随对应通路收口逐步补齐。
+当前实现基础方法（platform_name / get_owner_id / get_bot_open_id）、生命周期
+（initialize_runtime / shutdown_runtime）、本地发送原语（service_ready / send_message /
+add_typing / remove_typing）、Callback 侧出站（cb_*）、注册授权、入站事件解析
+（parse_event）与 GroupCapable 的群聊动作。
 """
 
 import json
 import logging
-from typing import Any, Callable, Dict, Optional, Tuple
-
-from services.gateway_client import post_to_gateway
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from .base import GroupCapable, IMAdapter
 from .models import IMEvent, IMEventKind
 
 logger = logging.getLogger(__name__)
+
+# 平台服务不可用的统一原因串：各原语在 service_ready 判定为不可用后
+# 发送 / 表情 / 群操作失败时共用（网关端点早退文案与此字面相同）
+_SERVICE_UNAVAILABLE = 'Feishu API service not enabled'
 
 
 def _determine_event_mode() -> str:
@@ -32,7 +35,7 @@ def _determine_event_mode() -> str:
         事件接收模式: http / longpoll
     """
     from config import FEISHU_EVENT_MODE
-    from services.feishu_longpoll import is_longpoll_available
+    from platforms.feishu_longpoll import is_longpoll_available
     available = is_longpoll_available()
 
     if FEISHU_EVENT_MODE == 'longpoll':
@@ -68,7 +71,12 @@ class FeishuAdapter(IMAdapter, GroupCapable):
         from config import FEISHU_OWNER_ID
         return FEISHU_OWNER_ID
 
-    def initialize_runtime(self, runtime_dir: str, has_gateway: bool) -> bool:
+    def get_bot_open_id(self) -> str:
+        """OpenAPI 服务未初始化 / 未启用时为空串"""
+        service = self._service()
+        return (service.bot_open_id or '') if service else ''
+
+    def initialize_runtime(self, runtime_dir: str) -> bool:
         """启动飞书运行时：OpenAPI 服务 + 长连接（仅 openapi 模式需要）
 
         webhook 模式无需建立连接，通知直接 POST 到 webhook URL。
@@ -82,8 +90,10 @@ class FeishuAdapter(IMAdapter, GroupCapable):
             恒为 True（飞书缺凭据时降级告警而非阻断启动，与改造前行为一致）
         """
         from config import (FEISHU_APP_ID, FEISHU_APP_SECRET, FEISHU_SEND_MODE,
-                            get_config)
-        from services.feishu_api import FeishuAPIService
+                            GATEWAY_URL, get_config)
+        from platforms.feishu_api import FeishuAPIService
+
+        has_gateway = bool(GATEWAY_URL)
 
         if FEISHU_SEND_MODE != 'openapi':
             logger.info("Feishu send mode: %s", FEISHU_SEND_MODE)
@@ -103,7 +113,7 @@ class FeishuAdapter(IMAdapter, GroupCapable):
         # 长连接（事件接收）：同样只在持有凭据时启动
         if _determine_event_mode() == 'longpoll':
             if FEISHU_APP_ID and FEISHU_APP_SECRET:
-                from services.feishu_longpoll import start_feishu_longpoll
+                from platforms.feishu_longpoll import start_feishu_longpoll
                 client = start_feishu_longpoll(
                     FEISHU_APP_ID, FEISHU_APP_SECRET, self._on_longpoll_event)
                 if client:
@@ -119,108 +129,132 @@ class FeishuAdapter(IMAdapter, GroupCapable):
 
     def shutdown_runtime(self) -> None:
         """停止飞书长连接客户端（未启动时为 no-op）"""
-        from services.feishu_longpoll import stop_feishu_longpoll
+        from platforms.feishu_longpoll import stop_feishu_longpoll
         stop_feishu_longpoll()
         logger.info("[shutdown] Feishu longpoll client stopped")
 
-    # --- Callback 侧出站 ---
+    # --- 出站：本地发送原语（本进程直发，无分流）与 cb_*（经 call_gateway）---
 
     @staticmethod
-    def _standalone_service():
-        """单机部署下可直发的 OpenAPI 服务；分离部署或服务不可用时返回 None
+    def _service() -> Optional[Any]:
+        """可用的 FeishuAPIService 实例；未初始化 / 未启用返回 None"""
+        from platforms.feishu_api import FeishuAPIService
+        service = FeishuAPIService.get_instance()
+        return service if service and service.enabled else None
 
-        返回 None 表示「本端发不出去」，调用方转走网关代发——这也覆盖了单机部署
-        但 FeishuAPIService 未就绪的情况（网关地址此时指向本机）。
+    def service_ready(self) -> bool:
+        """OpenAPI 服务未初始化 / 未启用即不可用"""
+        return self._service() is not None
+
+    def send_message(self, msg_type: str, content: Any, receive_id: str,
+                     message_id: str = '', **options: Any
+                     ) -> Tuple[bool, Union[List[str], str]]:
+        """按类型发送（契约见 IMAdapter.send_message）
+
+        - text：发文本
+        - markdown：包进 schema 2.0 卡片的 markdown 元素发送
+        - card：content 为卡片 dict（内部转 JSON）
+        - post：content 为富文本结构 dict
+
+        receive_id_type 未指定时传空，由平台 API 层按 ID 前缀自动检测。
+
+        Returns:
+            (ok, [message_id] 或错误信息)
         """
-        from config import IS_CALLBACK_BACKEND
-        if IS_CALLBACK_BACKEND:
-            return None
-        try:
-            from services.feishu_api import FeishuAPIService
-            service = FeishuAPIService.get_instance()
-            return service if service and service.enabled else None
-        except Exception as e:
-            logger.warning("[outbound] FeishuAPIService unavailable: %s", e)
-            return None
+        # 契约外形态明确拒绝：非字符串会在 API 层的前缀检测上抛异常，
+        # 跳过调用方的失败处理（空串留给 API 层按 No receive_id 拒绝）
+        if not isinstance(receive_id, str):
+            return False, 'receive_id must be str'
+        service = self._service()
+        if service is None:
+            return False, _SERVICE_UNAVAILABLE
+        receive_id_type = options.get('receive_id_type') or ''
+        reply_in_thread = bool(options.get('in_thread', False))
+        if msg_type == 'text':
+            result = service.reply_or_send_text(
+                content, receive_id, receive_id_type, message_id, reply_in_thread)
+        elif msg_type == 'markdown':
+            card = {'schema': '2.0',
+                    'config': {'wide_screen_mode': True},
+                    'body': {'direction': 'vertical',
+                             'elements': [{'tag': 'markdown',
+                                           'content': content}]}}
+            result = service.reply_or_send_card(
+                json.dumps(card, ensure_ascii=False), receive_id,
+                receive_id_type, message_id, reply_in_thread)
+        elif msg_type == 'card':
+            # 契约外形态明确拒绝（str 等会被转成合法形状发出）
+            if not isinstance(content, dict):
+                return False, 'card content must be dict'
+            result = service.reply_or_send_card(
+                json.dumps(content, ensure_ascii=False), receive_id,
+                receive_id_type, message_id, reply_in_thread)
+        elif msg_type == 'post':
+            result = service.reply_or_send_post(
+                content, receive_id, receive_id_type, message_id, reply_in_thread)
+        else:
+            return False, f'{msg_type} not supported on feishu'
+        # 飞书单片：成功时 id 包成单元素列表（base 契约），失败原样
+        ok, sent_id = result
+        return ok, [sent_id] if ok else sent_id
 
-    def cb_reply_text(self, text: str, receive_id: str,
+    def add_typing(self, receive_id: str = '',
+                   message_id: str = '') -> Tuple[bool, str]:
+        """标记「处理中」：在消息上打 Typing 表情"""
+        service = self._service()
+        if service is None:
+            return False, _SERVICE_UNAVAILABLE
+        ok, result = service.add_reaction(message_id, 'Typing')
+        return (True, '') if ok else (False, str(result))
+
+    def remove_typing(self, receive_id: str = '',
                       message_id: str = '') -> Tuple[bool, str]:
-        service = self._standalone_service()
-        if service:
-            # 永不抛异常（旧 outbound 契约）：调用方在裸后台线程执行回调，
-            # 抛出会跳过 running_pid 清理与队列 drain
-            try:
-                return service.reply_or_send_text(text, receive_id, 'chat_id', message_id)
-            except Exception as e:
-                return False, str(e)
+        """撤销「处理中」：清除消息上的 Typing 表情
 
-        data = {'msg_type': 'text', 'content': text,
+        remove_reaction 的失败返回值是已删个数（int）而非原因，故失败
+        文案在此固定；消息上没有 Typing 表情时同样按失败返回（对齐
+        改动前端点的成功判定）。
+        """
+        service = self._service()
+        if service is None:
+            return False, _SERVICE_UNAVAILABLE
+        ok, _deleted_count = service.remove_reaction(message_id, 'Typing')
+        return (True, '') if ok else (False, 'remove_typing failed')
+
+    def cb_send_message(self, msg_type: str, content: Any, receive_id: str,
+                        message_id: str = '') -> Tuple[bool, str]:
+        """按类型发消息（契约见 IMAdapter.cb_send_message）：载荷直传
+        /gw/feishu/send，构卡等由端点经本地原语完成"""
+        data = {'msg_type': msg_type, 'content': content,
                 'owner_id': self.get_owner_id(), 'chat_id': receive_id}
         if message_id:
             data['reply_to_message_id'] = message_id
-        ok, resp = post_to_gateway('/gw/feishu/send', data)
+        ok, resp = self.call_gateway('/gw/feishu/send', data)
         if not ok:
-            return False, resp
-        return True, resp.get('message_id', '')
-
-    def cb_reply_markdown(self, markdown: str, receive_id: str,
-                          message_id: str = '') -> Tuple[bool, str]:
-        card = {
-            "schema": "2.0",
-            "config": {"wide_screen_mode": True},
-            "body": {
-                "direction": "vertical",
-                "elements": [{"tag": "markdown", "content": markdown}]
-            }
-        }
-
-        service = self._standalone_service()
-        if service:
-            try:
-                return service.reply_or_send_card(
-                    json.dumps(card, ensure_ascii=False), receive_id, 'chat_id', message_id)
-            except Exception as e:
-                return False, str(e)
-
-        data = {'msg_type': 'interactive', 'content': card,
-                'owner_id': self.get_owner_id(), 'chat_id': receive_id}
-        if message_id:
-            data['reply_to_message_id'] = message_id
-        ok, resp = post_to_gateway('/gw/feishu/send', data)
-        if not ok:
-            return False, resp
+            return False, resp.get('error', 'send failed')
         return True, resp.get('message_id', '')
 
     def cb_add_typing(self, receive_id: str = '',
                       message_id: str = '') -> None:
-        self._cb_reaction('/gw/feishu/add-reaction', message_id,
-                          lambda service: service.add_reaction(message_id, 'Typing'))
+        self._cb_typing('/gw/feishu/add-typing', message_id)
 
     def cb_remove_typing(self, receive_id: str = '',
                          message_id: str = '') -> None:
-        self._cb_reaction('/gw/feishu/remove-reaction', message_id,
-                          lambda service: service.remove_reaction(message_id, 'Typing'))
+        self._cb_typing('/gw/feishu/remove-typing', message_id)
 
-    def _cb_reaction(self, endpoint: str, message_id: str, direct_call) -> None:
-        """Typing 表情的增删：单机直调 API，分离部署经网关；失败只记日志"""
+    def _cb_typing(self, endpoint: str, message_id: str) -> None:
+        """Typing 标记的增删：统一经 call_gateway（单机直调端点
+        handler、分离 HTTP 代发）；尽力而为，失败只记日志"""
         if not message_id:
             return
 
-        service = self._standalone_service()
-        if service:
-            try:
-                direct_call(service)
-            except Exception as e:
-                logger.warning("[cb-reaction] failed: %s", e)
-            return
-
-        ok, err = post_to_gateway(endpoint, {
+        ok, resp = self.call_gateway(endpoint, {
             'owner_id': self.get_owner_id(),
             'message_id': message_id,
-            'emoji_type': 'Typing',
         })
         if not ok:
-            logger.warning("[cb-reaction] gateway fallback failed: %s", err)
+            logger.warning("[cb-typing] %s failed: %s",
+                           endpoint, resp.get('error', 'unknown'))
 
     # --- 注册授权 ---
 
@@ -230,18 +264,26 @@ class FeishuAdapter(IMAdapter, GroupCapable):
 
     def start_authorization(self, owner_id: str, client_ip: str,
                             callback_url: str, binding_params: Dict[str, Any],
-                            old_callback_url: str = '') -> None:
+                            old_callback_url: str = ''
+                            ) -> Tuple[bool, str]:
         from handlers.feishu.authorization import _send_authorization_card
-        _send_authorization_card(owner_id, client_ip, callback_url,
-                                 binding_params, old_callback_url)
+        # 发卡是网络调用，放后台保持注册回执轻快；结果经卡片回调
+        # 入口就地处理（见 base.py 挂点说明）
+        import threading
+        threading.Thread(
+            target=_send_authorization_card, daemon=True,
+            name=f'feishu-auth-card-{owner_id[:12]}',
+            args=(owner_id, client_ip, callback_url, binding_params,
+                  old_callback_url)).start()
+        return True, 'authorization_pending: 授权卡片已发送，请在飞书中确认'
 
     def start_ws_authorization(self, owner_id: str, client_ip: str,
                                request_id: str, binding_params: Dict[str, Any],
                                old_ip: Optional[str] = None) -> bool:
         from handlers.feishu.authorization import (handle_ws_registration,
                                                    handle_ws_rebind_registration)
-        # old_ip is not None 即换绑（含旧 IP 未知的 ''），与 ws_handler
-        # 原 token 不匹配分支的分流一致，不能按 IP 真值判断
+        # old_ip is not None 即换绑（含旧 IP 未知的 ''），不能按
+        # IP 真值判断
         if old_ip is not None:
             return handle_ws_rebind_registration(owner_id, client_ip, request_id,
                                                  old_ip, binding_params)
@@ -249,8 +291,7 @@ class FeishuAdapter(IMAdapter, GroupCapable):
                                       binding_params)
 
     def get_gateway_metadata(self) -> Dict[str, Any]:
-        from handlers.feishu.authorization import get_bot_open_id
-        bot_open_id = get_bot_open_id()
+        bot_open_id = self.get_bot_open_id()
         return {'bot_open_id': bot_open_id} if bot_open_id else {}
 
     def default_binding_params(self) -> Dict[str, Any]:
@@ -274,13 +315,13 @@ class FeishuAdapter(IMAdapter, GroupCapable):
         表内容固定，首次调用后缓存（adapter 为进程内单例）。
         """
         if self._gateway_routes is None:
-            from handlers.feishu import (handle_add_reaction, handle_create_group,
-                                         handle_remove_reaction, handle_send_message)
+            from handlers.feishu import (handle_add_typing, handle_create_group,
+                                         handle_remove_typing, handle_send_message)
             self._gateway_routes = {
                 '/gw/feishu/send': handle_send_message,
                 '/gw/feishu/create-group': handle_create_group,
-                '/gw/feishu/add-reaction': handle_add_reaction,
-                '/gw/feishu/remove-reaction': handle_remove_reaction,
+                '/gw/feishu/add-typing': handle_add_typing,
+                '/gw/feishu/remove-typing': handle_remove_typing,
             }
         return self._gateway_routes
 
@@ -327,7 +368,10 @@ class FeishuAdapter(IMAdapter, GroupCapable):
             sender_id_obj = raw.get('event', {}).get('sender', {}).get('sender_id', {})
 
             # 构建 @提及 替换表（bot→删除，人员→@name(user_id)）并判断是否 @bot
-            mention_resolution, is_at_bot = build_mention_resolution(message.get('mentions'))
+            mentions = message.get('mentions')
+            # 身份懒加载且失败不缓存：无 mentions 的消息不该为它付一次 HTTP
+            mention_resolution, is_at_bot = build_mention_resolution(
+                mentions, self.get_bot_open_id() if mentions else '')
             # 解析消息纯文本内容（@ 占位符在解析过程中按 resolution 表替换）
             text = extract_message_text(
                 message.get('message_type', ''), message.get('content', '{}'),
@@ -370,46 +414,47 @@ class FeishuAdapter(IMAdapter, GroupCapable):
 
     # --- GroupCapable ---
 
-    @staticmethod
-    def _group_service():
-        """可用的 OpenAPI 服务实例，不可用时返回 None"""
-        from services.feishu_api import FeishuAPIService
-        service = FeishuAPIService.get_instance()
-        return service if service and service.enabled else None
-
-    def group_backend_ready(self) -> Tuple[bool, str]:
-        service = self._group_service()
-        if not service:
-            return False, 'Feishu API service not available'
-        return True, ''
+    def create_group(self, name: str, owner_id: str = '') -> Tuple[bool, str]:
+        service = self._service()
+        if service is None:
+            return False, _SERVICE_UNAVAILABLE
+        return service.create_group_chat(name, owner_id)
 
     def dissolve_group(self, chat_id: str) -> Tuple[bool, str]:
-        service = self._group_service()
-        if not service:
-            return False, 'Feishu API service not available'
+        service = self._service()
+        if service is None:
+            return False, _SERVICE_UNAVAILABLE
         return service.dissolve_group_chat(chat_id)
 
+    def chat_member_count(self, chat_id: str) -> Optional[int]:
+        """群成员数（不含 bot）；服务不可用 / 查询失败 / 缺字段或值无效均为 None
+
+        缺字段按失败而非 0——0 会让调用方判为单人群、不再要求 @bot，
+        与「失败时按多人群安全降级」的方向相反。
+        """
+        service = self._service()
+        if service is None:
+            logger.debug("[feishu] chat_member_count: service unavailable")
+            return None
+        ok, data = service.get_chat_info(chat_id)
+        if not ok:
+            logger.debug("[feishu] chat_member_count(%s) failed: %s", chat_id, data)
+            return None
+        try:
+            return int(data['user_count'])
+        except (KeyError, ValueError, TypeError) as e:
+            logger.debug("[feishu] chat_member_count(%s) invalid: %r", chat_id, e)
+            return None
+
     def cb_create_group(self, session_id: str, project_dir: str) -> Tuple[bool, str]:
-        from config import FEISHU_GROUP_NAME_PREFIX
-
-        owner_id = self.get_owner_id()
-        if self._standalone_service():
-            # 单机模式：调网关侧统一入口，建群 + 落账一次完成，
-            # 幂等与归属校验都在该入口内部
-            try:
-                from handlers.feishu import create_group_chat_and_record
-                return create_group_chat_and_record(
-                    owner_id, session_id, project_dir, FEISHU_GROUP_NAME_PREFIX)
-            except Exception as e:
-                # 不回落网关：单机下网关即本进程，重试必然同样失败
-                logger.warning("[cb_create_group] create_group_chat_and_record unavailable: %s", e)
-                return False, str(e)
-
-        ok, resp = post_to_gateway('/gw/feishu/create-group', {
-            'owner_id': owner_id,
+        """create-group 端点适配：统一经 call_gateway，单机/分离同源
+        （群名前缀从 binding 取，与分离部署一致；建群 + 落账一次完成，
+        幂等与归属校验在端点内部）"""
+        ok, resp = self.call_gateway('/gw/feishu/create-group', {
+            'owner_id': self.get_owner_id(),
             'session_id': session_id,
             'project_dir': project_dir,
         })
         if not ok:
-            return False, resp
+            return False, resp.get('error', 'create group failed')
         return True, resp.get('chat_id', '')

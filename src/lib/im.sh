@@ -53,11 +53,14 @@ case "$IM_PLATFORM" in
     feishu)
         source "$LIB_DIR/feishu.sh"
         ;;
+    wechat)
+        source "$LIB_DIR/wechat.sh"
+        ;;
     *)
         # 配置错误：fail-fast 终止 hook，不带着无效平台继续跑
         # log_error 只写日志文件，同时输出到 stderr 才能让用户看到原因
-        echo "[im.sh] ERROR: Unknown IM_PLATFORM: $IM_PLATFORM (expected: feishu)" >&2
-        log_error "[im.sh] Unknown IM_PLATFORM: $IM_PLATFORM (expected: feishu)"
+        echo "[im.sh] ERROR: Unknown IM_PLATFORM: $IM_PLATFORM" >&2
+        log_error "[im.sh] Unknown IM_PLATFORM: $IM_PLATFORM"
         exit 1
         ;;
 esac
@@ -81,6 +84,9 @@ im_channel_ready() {
         feishu)
             _feishu_channel_ready
             ;;
+        wechat)
+            _wechat_channel_ready
+            ;;
         *)
             return 1
             ;;
@@ -98,6 +104,9 @@ im_get_owner_id() {
     case "$IM_PLATFORM" in
         feishu)
             get_config "FEISHU_OWNER_ID" ""
+            ;;
+        wechat)
+            get_config "WECHAT_OWNER_ID" ""
             ;;
         *)
             echo ""
@@ -164,6 +173,9 @@ send_user_prompt_notification() {
         feishu)
             _feishu_send_user_prompt "$message_text"
             ;;
+        wechat)
+            _wechat_send_user_prompt "$message_text"
+            ;;
         *)
             log_error "[im.sh] Unsupported IM platform: $IM_PLATFORM"
             return 1
@@ -183,6 +195,14 @@ send_user_prompt_notification() {
 #   $1 - custom_footer_hint  自定义底部提示（可选，空则由平台取默认文案）
 #   $2 - no_buttons          "true" 表示不生成交互按钮（降级模式）
 #
+# 返回:
+#   0 - 通知已送出
+#   1 - 通知不可用，permission.sh 据此回退终端
+#
+# 发送失败统一返回 1：飞书卡片发送失败时 send_feishu_card 内部会降级
+# 发送文本告知用户，但文本无交互能力，返回值仍为 1；微信无降级通道，
+# 发送失败即返回 1
+#
 # 依赖变量（由 permission.sh 设置）:
 #   TOOL_NAME, PROJECT_NAME, TIMESTAMP, COMMAND_CONTENT, DESCRIPTION,
 #   TEMPLATE_COLOR, SESSION_ID, PROJECT_DIR, REQUEST_ID, OWNER_ID, RESOLVED_CHAT_ID
@@ -194,6 +214,10 @@ send_permission_notification() {
     case "$IM_PLATFORM" in
         feishu)
             _feishu_send_permission_notification "$custom_footer_hint" "$no_buttons"
+            ;;
+        wechat)
+            # no_buttons 对微信无意义（无按钮概念），忽略
+            _wechat_send_permission_notification "$custom_footer_hint"
             ;;
         *)
             log_error "[im.sh] Unsupported IM platform: $IM_PLATFORM"
@@ -209,8 +233,12 @@ send_permission_notification() {
 #   $1 - questions_json  AskUserQuestion 的 questions 数组 JSON
 #
 # 返回:
-#   0 - 卡片构建成功（发送失败由平台内部降级处理，不上报）
-#   1 - 卡片构建失败（permission.sh 据此回退终端）
+#   0 - 通知已送出
+#   1 - 通知不可用，permission.sh 据此回退终端
+#
+# 发送失败统一返回 1：飞书卡片发送失败时 send_feishu_card 内部会降级
+# 发送文本告知用户，但文本无交互能力，返回值仍为 1；微信无降级通道，
+# 发送失败即返回 1
 #
 # 依赖变量（由 permission.sh 设置）:
 #   PROJECT_NAME, TIMESTAMP, SESSION_ID, PROJECT_DIR, REQUEST_ID, OWNER_ID,
@@ -222,6 +250,9 @@ send_ask_question_notification() {
     case "$IM_PLATFORM" in
         feishu)
             _feishu_send_ask_question "$questions_json"
+            ;;
+        wechat)
+            _wechat_send_ask_question "$questions_json"
             ;;
         *)
             log_error "[im.sh] Unsupported IM platform: $IM_PLATFORM"
@@ -253,6 +284,9 @@ send_stop_notification() {
     case "$IM_PLATFORM" in
         feishu)
             _feishu_send_stop_notification "$response_content" "$thinking"
+            ;;
+        wechat)
+            _wechat_send_stop_notification "$response_content" "$thinking"
             ;;
         *)
             log_error "[im.sh] Unsupported IM platform: $IM_PLATFORM"

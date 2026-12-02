@@ -10,8 +10,10 @@
 #   2. 环境配置 - 从 .env 文件读取配置
 #   3. 日志记录 - 统一的日志接口
 #
-# 导出变量:
-#   PROJECT_ROOT    - 项目根目录
+# 提供变量（source 后进程内可用）:
+#   PROJECT_ROOT    - 项目根目录（一律按脚本自身位置推导，不进环境：
+#                     防服务启动链注入值劫持其他部署拷贝的脚本）
+# 导出变量（进环境，供 exec 的子进程读取）:
 #   SRC_DIR         - 源代码目录 (src/)
 #   LIB_DIR         - Shell 库目录 (src/lib/)
 #   CONFIG_DIR      - 配置目录 (src/config/)
@@ -19,7 +21,7 @@
 #   SHARED_DIR      - 共享资源目录 (src/shared/)
 #   LOG_DIR         - 日志目录 (log/)
 #   RUNTIME_DIR     - 运行时目录 (runtime/)
-#   AUTH_TOKEN_FILE - 认证令牌文件 (runtime/auth_token.json)
+#   AUTH_TOKEN_FILE - 认证令牌文件 (runtime/auth_token_<platform>.json)
 #   PYTHON3         - Python 3 解释器路径 (自动检测)
 #
 # 函数:
@@ -61,11 +63,10 @@ get_project_root() {
     printf '%s' "$(cd "${real_lib_dir}/../.." && pwd)"
 }
 
-# 初始化并导出路径变量
-if [ -z "$PROJECT_ROOT" ]; then
-    PROJECT_ROOT="$(get_project_root)"
-    export PROJECT_ROOT
-fi
+# 初始化路径变量：一律按脚本自身位置推导、不沿用环境值——
+# 沿用 + export 会让服务启动的 agent/hook 子进程里其他部署拷贝的脚本
+# 捡到注入值，写错日志目录、误判会话归属（多部署串台的根源之一）
+PROJECT_ROOT="$(get_project_root)"
 
 # 定义各目录路径
 SRC_DIR="$PROJECT_ROOT/src"
@@ -75,9 +76,8 @@ TEMPLATES_DIR="$SRC_DIR/templates"
 SHARED_DIR="$SRC_DIR/shared"
 LOG_DIR="$PROJECT_ROOT/log"
 RUNTIME_DIR="$PROJECT_ROOT/runtime"
-AUTH_TOKEN_FILE="$RUNTIME_DIR/auth_token.json"
 
-export SRC_DIR LIB_DIR CONFIG_DIR TEMPLATES_DIR SHARED_DIR LOG_DIR RUNTIME_DIR AUTH_TOKEN_FILE
+export SRC_DIR LIB_DIR CONFIG_DIR TEMPLATES_DIR SHARED_DIR LOG_DIR RUNTIME_DIR
 
 # =============================================================================
 # 第二部分：Python 环境初始化（运行时）
@@ -531,3 +531,12 @@ log_command() {
 
     log "Command logged to: ${log_filename}"
 }
+
+# 认证令牌文件按 IM_PLATFORM 分文件（与服务端 AuthTokenStore 同规则）。
+# 空值兜底与 im.sh 的 IM_PLATFORM 分发写法一致；get_config 定义在文件
+# 前部，故此赋值放文件尾
+_auth_token_platform=$(get_config "IM_PLATFORM" "feishu")
+[ -z "$_auth_token_platform" ] && _auth_token_platform="feishu"
+AUTH_TOKEN_FILE="$RUNTIME_DIR/auth_token_${_auth_token_platform}.json"
+unset _auth_token_platform
+export AUTH_TOKEN_FILE

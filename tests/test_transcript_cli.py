@@ -7,6 +7,8 @@
     - 绝对路径调用：Python 侧 subprocess 的实际调用方式
     - 退出码语义：缺失文件 = 1、轮次未落盘 = 2、非法字节提取失败 = 1
     - Codex 持久化格式 + turn_id：第二参数透传到提取器切片指定轮次
+    - Codex stdout 格式命中但无内容时 jq 分支返回 {} 归「无内容」，
+      jq-only 环境不误报硬失败（三态契约一致性）
 """
 
 import json
@@ -121,6 +123,37 @@ class TestTranscriptCli(unittest.TestCase):
         data = json.loads(result.stdout)
         self.assertIn('第一轮答复', data['texts'])
         self.assertNotIn('第二轮答复', ''.join(data['texts']))
+
+    @unittest.skipUnless(shutil.which('jq'),
+                         'jq-only 行为：无 jq 时两个解析器都不可用，按环境级故障归 1')
+    def test_codex_stdout_empty_exits_two_without_python(self):
+        """Codex stdout 格式命中但无可提取内容时归「无内容」，jq-only 不误报
+
+        jq 分支以 null 专表「非本格式，交给 python」，格式命中但内容为空
+        返回 {}——否则 python 不可用时 {} 场景会落到 return 1，同一输入
+        在 python 可用时却是 2，三态契约在两种环境不一致
+        """
+        fixture = os.path.join(self._tmpdir, 'codex-stdout-empty.jsonl')
+        records = [
+            {'type': 'thread.started', 'thread_id': 'thread-9'},
+            {'type': 'item.completed',
+             'item': {'type': 'reasoning', 'summary': '思考中'}},
+        ]
+        with open(fixture, 'w', encoding='utf-8') as f:
+            for rec in records:
+                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+        script = (
+            'source src/lib/core.sh; source src/lib/json.sh; json_init\n'
+            'JSON_HAS_PYTHON3=false\n'
+            'source src/lib/transcript.sh\n'
+            'extract_response_from_file "$1" "" 1\n'
+        )
+        result = subprocess.run(
+            ['bash', '-c', script, '_', fixture],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, timeout=30, cwd=ROOT)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout.strip(), '')
 
 
 if __name__ == '__main__':

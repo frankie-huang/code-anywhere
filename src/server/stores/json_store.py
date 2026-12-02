@@ -5,8 +5,15 @@
     - __init__(data_dir)：路径、文件锁、目录创建、_post_init 钩子
     - _load / _save：委托 utils.atomic_json（含 isinstance 校验 + tmp 清理）
 
-子类只需声明 STORE_NAME / LOG_TAG，并保留各自的业务方法。需要在加载后重建
-内存索引或执行无条件迁移的子类，覆写 _post_init()。
+子类扩展点（覆写即生效）：
+    - _store_filename()：落盘文件名（默认 STORE_NAME.json；需要按维度
+      分文件的子类覆写注入，如 AuthTokenStore 按 IM_PLATFORM 分文件）
+    - _post_init()：加载后重建内存索引或执行无条件迁移
+
+子类读取路径事实走公共 property（file_path / data_dir），不直接摸
+_file_path/_data_dir 内部变量。
+
+子类只需声明 STORE_NAME / LOG_TAG，并保留各自的业务方法。
 
 STORE_NAME 为逻辑名，「.json」由基类拼接；换介质策略见 stores 包 docstring。
 
@@ -53,9 +60,9 @@ class JsonStore(object):
 
     def __init__(self, data_dir: str):
         if not self.STORE_NAME:
-            raise ValueError('%s must define STORE_NAME' % type(self).__name__)
+            raise ValueError(f'{type(self).__name__} must define STORE_NAME')
         self._data_dir = data_dir
-        self._file_path = os.path.join(data_dir, self.STORE_NAME + '.json')
+        self._file_path = os.path.join(data_dir, self._store_filename())
         self._file_lock = threading.Lock()
         os.makedirs(data_dir, exist_ok=True)
         # 子类钩子：此时 _file_path/_file_lock 已就绪，可安全重建索引或执行迁移
@@ -65,6 +72,14 @@ class JsonStore(object):
     def _post_init(self):
         """子类钩子：加载后重建内存索引 / 执行无条件迁移。默认空实现。"""
         pass
+
+    def _store_filename(self) -> str:
+        """store 落盘文件名（默认 STORE_NAME.json）
+
+        子类可覆盖注入维度（如 AuthTokenStore 按 IM_PLATFORM 分文件），
+        __init__ 经本钩子确定 _file_path——文件名是构造决策，一次定对
+        """
+        return self.STORE_NAME + '.json'
 
     @classmethod
     def initialize(cls, data_dir: str) -> 'JsonStore':
@@ -81,6 +96,16 @@ class JsonStore(object):
         用 cls.__dict__ 读取本类自己的 _instance，避免继承链上误返回兄弟类实例。
         """
         return cls.__dict__.get('_instance')
+
+    @property
+    def file_path(self) -> str:
+        """store 落盘文件完整路径（迁移比对/rename 目标等物理事实场景）"""
+        return self._file_path
+
+    @property
+    def data_dir(self) -> str:
+        """store 数据目录（迁移扫描同目录旧文件等场景）"""
+        return self._data_dir
 
     def _load(self) -> Dict[str, Any]:
         return atomic_load_json(self._file_path, default={}, tag=self.LOG_TAG)

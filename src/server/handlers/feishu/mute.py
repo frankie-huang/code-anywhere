@@ -1,51 +1,26 @@
 """
-Mute / Unmute - /mute /unmute 命令处理 + 静音列表卡片
+Mute / Unmute - /mute /unmute 命令壳 + 静音列表卡片
 
-从 __init__.py 拆分，保持原有逻辑不变。
+分流与动作在 services/command_core（exec_mute / exec_unmute），本模块
+只保留飞书形态差异：/mute list 渲染为卡片（取数与核心同源
+SessionFacade.list_muted）。无参命令定位当前会话（resolve_quoted_session），
+有参数（目录 / session-id）直达操作、不做定位——与拆分前行为一致。
 """
 
-import json
 import logging
 from datetime import datetime
 from typing import Any, Dict, List
 
+from platforms import get_im_adapter
 from platforms.models import IMEvent
 from utils.concurrency import run_in_background
+from services.command_core import (
+    MUTE_DIR_STATUS_LABELS, exec_mute, exec_unmute, resolve_quoted_session)
 from services.session_facade import SessionFacade
 
-from .utils import (
-    _SESSION_NOT_FOUND_HINT, _SESSION_UNRESOLVED_HINT,
-)
-from .message import _send_notice_message
+from .message import _feishu_replier, _send_notice_message
 
 logger = logging.getLogger(__name__)
-
-
-# =============================================================================
-# 静音：/mute /unmute 命令 + 自动解除
-# =============================================================================
-# mute 状态由 SessionFacade 管理：callback 端 session_chat_store 为权威源，
-# gateway 端本地缓存（write-through + lazy read-through）。
-# handle_send_message 的出站拦截稳态下命中缓存零 RPC。
-
-def _pick_mute_target(route_info: Dict[str, str], chat_id: str,
-                      message_id: str) -> str:
-    """从已解析好的 route_info 中提取目标 session_id，无法解析时给用户反馈
-
-    仅用于用户主动命令（/mute、/unmute）。被动钩子（auto_unmute）自己内联判断，
-    不经过此函数。
-
-    Returns:
-        解析成功返回 session_id，失败返回 ''
-    """
-    source = route_info.get('source', '')
-    if SessionFacade.RouteSource.is_resolved(source):
-        return route_info.get('session_id', '')
-    hint = (_SESSION_NOT_FOUND_HINT
-            if SessionFacade.RouteSource.is_parent_not_found(source)
-            else _SESSION_UNRESOLVED_HINT)
-    run_in_background(_send_notice_message, (chat_id, hint, message_id))
-    return ''
 
 
 def _handle_mute_command(event: IMEvent, args: str, binding: dict) -> None:
@@ -66,55 +41,20 @@ def _handle_mute_command(event: IMEvent, args: str, binding: dict) -> None:
 
     trimmed = args.strip()
 
-    # /mute list → 查看静音列表
+    # /mute list 渲染归壳：飞书为卡片（微信 markdown 列表在其壳内）
     if trimmed == 'list':
         run_in_background(_send_mute_list_card, (binding, chat_id, message_id))
         return
 
-    # 参数以 / 开头 → 目录 mute
-    if trimmed.startswith('/'):
-        recursive = trimmed.endswith('/**')
-        dir_path = trimmed[:-3] if recursive else trimmed
-        if not dir_path:
-            dir_path = '/'
-        result = SessionFacade.mute_dir(binding, dir_path, recursive=recursive)
-        if result is None:
-            run_in_background(_send_notice_message,
-                               (chat_id, "目录静音操作失败，请查看日志。", message_id))
-            return
-        display = f"`{dir_path.rstrip('/')}/**`" if recursive else f"`{dir_path}`"
-        text = f"目录 {display} {result['message']}"
-        run_in_background(_send_notice_message, (chat_id, text, message_id))
-        return
-
-    # 非空参数（非 list、非 / 开头）→ 视为 session-id 直接 mute
+    reply = _feishu_replier(chat_id, message_id)
     if trimmed:
-        changed = SessionFacade.mute(binding, trimmed)
-        if changed is None:
-            run_in_background(_send_notice_message,
-                               (chat_id, "静音操作失败，请确认 session ID 是否完整且正确。", message_id))
-            return
-        text = (f"已静音 session `{trimmed[:8]}`，后续消息将不再推送到此处。"
-                if changed else f"session `{trimmed[:8]}` 已处于静音状态。")
-        run_in_background(_send_notice_message, (chat_id, text, message_id))
+        # 目录 / session-id 直达：不做当前会话定位（定位失败不应拦截直达操作）
+        exec_mute(binding, args, '', reply)
         return
 
-    # 无参数 → 静音当前会话
-    route_info = SessionFacade.resolve_from_message(binding, event)
-    session_id = _pick_mute_target(route_info, chat_id, message_id)
-    if not session_id:
-        return
-
-    changed = SessionFacade.mute(binding, session_id)
-    if changed is None:
-        run_in_background(_send_notice_message,
-                           (chat_id, "静音操作失败，请查看日志。", message_id))
-        return
-
-    sid_tag = f"session `{session_id[:8]}`"
-    text = (f"已静音 {sid_tag}，后续消息将不再推送到此处。发送消息继续会话时会自动解除静音，也可通过 /unmute 手动解除。" if changed
-            else f"{sid_tag} 已处于静音状态。")
-    run_in_background(_send_notice_message, (chat_id, text, message_id))
+    session_id = resolve_quoted_session(binding, event, reply)
+    if session_id:
+        exec_mute(binding, args, session_id, reply)
 
 
 def _handle_unmute_command(event: IMEvent, args: str, binding: dict) -> None:
@@ -126,65 +66,23 @@ def _handle_unmute_command(event: IMEvent, args: str, binding: dict) -> None:
         /unmute /path          — 解除目录静音，或标记为不静音
         /unmute /path/**       — 解除目录递归静音，或标记目录及其所有子目录为不静音
     """
-    chat_id = event.chat_id
-    message_id = event.message_id
-
     if not binding:
         return
 
     trimmed = args.strip()
-
-    # 参数以 / 开头 → 目录 unmute
-    if trimmed.startswith('/'):
-        recursive = trimmed.endswith('/**')
-        dir_path = trimmed[:-3] if recursive else trimmed
-        if not dir_path:
-            dir_path = '/'
-        result = SessionFacade.unmute_dir(binding, dir_path, recursive=recursive)
-        if result is None:
-            run_in_background(_send_notice_message,
-                               (chat_id, "目录加白操作失败，请查看日志。", message_id))
-            return
-        display = f"`{dir_path.rstrip('/')}/**`" if recursive else f"`{dir_path}`"
-        text = f"目录 {display} {result['message']}"
-        run_in_background(_send_notice_message, (chat_id, text, message_id))
-        return
-
-    # 非空参数（非 / 开头）→ 视为 session-id 直接 unmute
+    reply = _feishu_replier(event.chat_id, event.message_id)
     if trimmed:
-        changed = SessionFacade.unmute(binding, trimmed)
-        if changed is None:
-            run_in_background(_send_notice_message,
-                               (chat_id, "解除静音失败，请确认 session ID 是否完整且正确。", message_id))
-            return
-        text = (f"已解除 session `{trimmed[:8]}` 的静音。"
-                if changed else f"session `{trimmed[:8]}` 当前未处于静音状态。")
-        run_in_background(_send_notice_message, (chat_id, text, message_id))
+        exec_unmute(binding, args, '', reply)
         return
 
-    # 无参数 → 解除当前会话静音
-    route_info = SessionFacade.resolve_from_message(binding, event)
-    session_id = _pick_mute_target(route_info, chat_id, message_id)
-    if not session_id:
-        return
-
-    changed = SessionFacade.unmute(binding, session_id)
-    if changed is None:
-        run_in_background(_send_notice_message,
-                           (chat_id, "解除静音失败，请查看日志。", message_id))
-        return
-
-    sid_tag = f"session `{session_id[:8]}`"
-    text = (f"已解除 {sid_tag} 的静音。" if changed
-            else f"{sid_tag} 当前未处于静音状态。")
-    run_in_background(_send_notice_message, (chat_id, text, message_id))
+    session_id = resolve_quoted_session(binding, event, reply)
+    if session_id:
+        exec_unmute(binding, args, session_id, reply)
 
 
 def _send_mute_list_card(binding: Dict[str, Any], chat_id: str,
                          reply_to: str) -> None:
     """构建并发送静音列表卡片（后台线程调用）"""
-    from services.feishu_api import FeishuAPIService
-
     result = SessionFacade.list_muted(binding)
     if result is None:
         _send_notice_message(chat_id, "查询静音列表失败，请查看日志。", reply_to)
@@ -203,21 +101,10 @@ def _send_mute_list_card(binding: Dict[str, Any], chat_id: str,
     )}]
     if dirs:
         dir_parts = [f"**目录规则 ({len(dirs)})**", ""]
-        from stores.directory_store import (
-            S_MUTED, S_MUTED_RECURSIVE, S_MUTED_CHILDREN,
-            S_UNMUTED, S_UNMUTED_RECURSIVE,
-        )
-        _status_labels = {
-            S_MUTED: '静音·自身',
-            S_MUTED_RECURSIVE: '静音·自身+子目录',
-            S_MUTED_CHILDREN: '静音·仅子目录',
-            S_UNMUTED: '不静音·自身',
-            S_UNMUTED_RECURSIVE: '不静音·自身+子目录',
-        }
         for d in dirs:
             ts = max(d.get('muted_at', 0), d.get('unmuted_at', 0), d.get('recursive_at', 0))
             date_str = datetime.fromtimestamp(ts).strftime('%Y-%m-%d') if ts else ''
-            label = _status_labels.get(d.get('status', ''), d.get('status', ''))
+            label = MUTE_DIR_STATUS_LABELS.get(d.get('status', ''), d.get('status', ''))
             dir_parts.append(f"- `{d['project_dir']}`  [{label}]  {date_str}")
         elements.append({
             "tag": "column_set",
@@ -271,14 +158,13 @@ def _send_mute_list_card(binding: Dict[str, Any], chat_id: str,
         }
     }
 
-    service = FeishuAPIService.get_instance()
-    if not service or not service.enabled:
+    adapter = get_im_adapter()
+    if not adapter.service_ready():
         logger.error("[feishu] Failed to send mute list card: FeishuAPIService not available")
         return
 
-    card_json = json.dumps(card, ensure_ascii=False)
-    success, _ = service.reply_or_send_card(card_json, chat_id, 'chat_id', reply_to)
+    success, _ = adapter.send_message('card', card, chat_id, reply_to)
 
     if not success:
-        logger.error("[feishu] Failed to send mute list card, fallback to text")
+        logger.error("[feishu] Failed to send mute list card, fallback to notice")
         _send_notice_message(chat_id, "静音列表卡片发送失败，请使用 `/unmute` 命令操作", reply_to)

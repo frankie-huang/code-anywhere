@@ -26,12 +26,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from platforms.models import IMEvent
 from utils.concurrency import run_in_background
 from services.callback_client import forward_decision
+from services.command_core import resolve_agent_command_from_binding
 
 from .utils import (
     TOAST_SUCCESS, TOAST_ERROR, TOAST_WARNING, TOAST_INFO,
     _sanitize_user_content,
     _verify_operator_match, find_binding,
-    _resolve_agent_command_from_binding,
 )
 from .message import (
     _add_typing_reaction,
@@ -200,7 +200,7 @@ def _handle_new_session_form(event: IMEvent, form_values: dict) -> Tuple[bool, d
 
     # 如果没有选择命令，从 binding 获取默认命令
     if not command:
-        ok, agent_type, result = _resolve_agent_command_from_binding(binding, '')
+        ok, agent_type, result = resolve_agent_command_from_binding(binding, '')
         if not ok:
             return True, {
                 'toast': {

@@ -6,17 +6,21 @@ Feishu Utils - 飞书处理器通用工具
 - 全局状态（群成员缓存、消息日志器）
 - 内容脱敏 / 路径截断
 - binding 查找、operator 验证
-- agent 命令解析
+
+命令解析（参数/命令名/agent 命令表）与会话定位 hint 常量在
+services/command_core。
 """
 
 import json
 import logging
 import os
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 # setup_logging 由 main.py 启动时将 shared/ 加入 sys.path
 from logging_config import setup_logging
+from platforms import get_im_adapter
+from platforms.base import GroupCapable
 from platforms.models import IMEvent
 from utils.ttl_cache import TTLCache
 
@@ -34,10 +38,6 @@ TOAST_INFO = 'info'
 
 # 协作者允许执行的命令白名单（其余命令仅 owner 可执行）
 _COLLABORATOR_ALLOWED_COMMANDS = {'clear', 'stop', 'copy'}
-
-# 会话路由失败时的通用反馈文案（/mute /unmute / 主路由等场景共用）
-_SESSION_NOT_FOUND_HINT = "无法找到对应的会话（可能已过期、被清理或服务暂时不可用）。"
-_SESSION_UNRESOLVED_HINT = "无法确定目标会话，请在群聊中或回复某条会话消息时使用。"
 
 # =========================================================================
 # 全局状态
@@ -152,26 +152,20 @@ def _is_multi_person_group(chat_id: str) -> bool:
     """判断群聊是否为多人群（成员数 > 2）
 
     用于 @bot 过滤：单人群（owner + bot）不需要 @bot，多人群需要 @bot。
-    内部缓存 user_count 60 秒（_group_member_cache），减少 API 调用。
+    内部缓存成员数 60 秒（_group_member_cache），减少 API 调用。
     API 失败时安全降级为 True（要求 @bot），不缓存。
     """
     cached = _group_member_cache.get(chat_id)
     if cached is None:
-        from services.feishu_api import FeishuAPIService
-        service = FeishuAPIService.get_instance()
-        success, data = service.get_chat_info(chat_id)
-        if not success:
-            logger.warning("[feishu] Failed to get chat info for %s, defaulting to multi-person", chat_id)
-            return True
-        try:
-            cached = int(data.get('user_count', '0'))
-        except (ValueError, TypeError):
-            logger.warning("[feishu] Invalid user_count for %s, defaulting to multi-person", chat_id)
+        adapter = get_im_adapter()
+        cached = adapter.chat_member_count(chat_id) if isinstance(adapter, GroupCapable) else None
+        if cached is None:
+            logger.warning("[feishu] Failed to get member count for %s, defaulting to multi-person", chat_id)
             return True
         _group_member_cache.put(chat_id, cached)
-        logger.debug("[feishu] Group %s user_count=%d", chat_id, cached)
+        logger.debug("[feishu] Group %s member_count=%d", chat_id, cached)
 
-    # user_count 不含 bot；单人群 = 1 个用户 + bot，多人群 = 2+ 个用户
+    # 成员数不含 bot；单人群 = 1 个用户 + bot，多人群 = 2+ 个用户
     return cached > 1
 
 
@@ -323,109 +317,6 @@ def find_binding(id_values: List[str], scene: str) -> Optional[Dict[str, Any]]:
 
 
 # =========================================================================
-# Agent 命令解析
-# =========================================================================
-
-def _build_agent_commands_from_binding(binding):
-    """从 binding 构建 agent commands 映射
-
-    Returns:
-        如 {'claude': ['claude', 'claude --model opus'], 'codex': ['codex']}
-    """
-    if not binding:
-        return {}
-    from config import VALID_AGENTS
-    result = {}
-    for at in VALID_AGENTS:
-        cmds = binding.get('%s_commands' % at)
-        if cmds:
-            result[at] = cmds
-    return result
-
-
-def _merge_agent_commands(agent_commands: Dict[str, List[str]],
-                          default_agent: str) -> List[Tuple[str, str]]:
-    """将多 agent 的命令列表合并为有序列表，default_agent 排在前面
-
-    Returns:
-        如 [('codex', 'codex'), ('claude', 'claude'), ('claude', 'claude --model opus')]
-    """
-    from config import VALID_AGENTS
-    order = [default_agent] + [a for a in VALID_AGENTS if a != default_agent]
-    merged: List[Tuple[str, str]] = []
-    for at in order:
-        for cmd in agent_commands.get(at, []):
-            merged.append((at, cmd))
-    return merged
-
-
-def _resolve_agent_command_from_binding(
-    binding: Optional[Dict[str, Any]],
-    cmd_arg: str
-) -> Tuple[bool, str, str]:
-    """从 binding 解析 agent 类型和命令
-
-    Args:
-        binding: 绑定信息字典（包含 claude_commands, codex_commands）
-        cmd_arg: 用户输入的 --cmd 参数值，可以是:
-            - 空字符串：返回默认 agent 的首条命令
-            - agent_type::command 格式（如 codex::codex）
-            - 数字字符串（索引，从 0 开始，在合并列表中）
-            - 名称子串（大小写敏感匹配）
-
-    Returns:
-        (success, agent_type, command_or_error):
-            - success=True, agent_type=匹配到的 agent 类型, command_or_error=命令字符串
-            - success=False, agent_type='', command_or_error=错误提示信息
-    """
-    if not binding:
-        return (False, '', '用户未注册，无法获取命令列表')
-
-    agent_commands = _build_agent_commands_from_binding(binding)
-    if not agent_commands:
-        return (False, '', '该用户注册信息中没有命令列表，请重新注册')
-
-    default_agent = binding.get('default_agent', 'claude')
-    merged = _merge_agent_commands(agent_commands, default_agent)
-    available = ', '.join('`[%s] %s::%s`' % (i, at, cmd) for i, (at, cmd) in enumerate(merged))
-
-    if not cmd_arg:
-        if default_agent in agent_commands:
-            return (True, default_agent, agent_commands[default_agent][0])
-        at, cmd = merged[0]
-        return (True, at, cmd)
-
-    # agent_type::command 格式（验证 agent_type 和 command 合法性）
-    if '::' in cmd_arg:
-        parts = cmd_arg.split('::', 1)
-        req_at, req_cmd = parts[0], parts[1]
-        if req_at in agent_commands and req_cmd in agent_commands[req_at]:
-            return (True, req_at, req_cmd)
-        return (False, '', '无效的命令 "%s"，可用命令: %s' % (cmd_arg, available))
-
-    # 数字索引
-    if cmd_arg.isdigit():
-        idx = int(cmd_arg)
-        if 0 <= idx < len(merged):
-            at, cmd = merged[idx]
-            return (True, at, cmd)
-        return (False, '', '索引 %s 超出范围，可用命令: %s' % (cmd_arg, available))
-
-    # 子串匹配（精确匹配优先，多个子串匹配时报歧义错误）
-    exact = [(at, cmd) for at, cmd in merged if cmd_arg == cmd]
-    if len(exact) == 1:
-        return (True, exact[0][0], exact[0][1])
-    matches = [(at, cmd) for at, cmd in merged if cmd_arg in cmd]
-    if len(matches) == 1:
-        return (True, matches[0][0], matches[0][1])
-    if len(matches) > 1:
-        matched_list = ', '.join('`%s::%s`' % (at, cmd) for at, cmd in matches)
-        return (False, '', '"%s" 匹配到多个命令: %s，请更精确地指定' % (cmd_arg, matched_list))
-
-    return (False, '', '未找到匹配 "%s" 的命令，可用命令: %s' % (cmd_arg, available))
-
-
-# =========================================================================
 # Callback 通信工具
 # =========================================================================
 
@@ -443,3 +334,18 @@ def _set_last_message_id_to_callback(binding: Dict[str, Any],
     """
     from services.session_facade import SessionFacade
     return SessionFacade.set_last_message_id(binding, session_id, message_id)
+
+
+def _get_last_message_id_from_callback(binding: Dict[str, Any],
+                                       session_id: str) -> str:
+    """通过 Callback 后端查询 session 的 last_message_id
+
+    Args:
+        binding: 绑定信息字典（包含 _owner_id、callback_url、auth_token）
+        session_id: 会话 ID
+
+    Returns:
+        last_message_id，session 无锚点或查询失败返回空字符串
+    """
+    from services.session_facade import SessionFacade
+    return SessionFacade.get_last_message_id(binding, session_id)

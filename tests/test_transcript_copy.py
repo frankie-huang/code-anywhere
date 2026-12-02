@@ -214,7 +214,7 @@ class TestCopyNotSessionAnchor(unittest.TestCase):
                                 'message': {'content': [
                                     {'type': 'text', 'text': '答复'}]}}) + '\n')
         self.store.save('sid-anchor', 'oc_1')
-        self.store.set_transcript_path('sid-anchor', fixture)
+        self.store.set_meta('sid-anchor', transcript_path=fixture)
         # 预置既有锚点（stop 卡片）：/copy 不得挪动也不得清空
         self.store.set_last_message_id('sid-anchor', 'om_stop_card')
 

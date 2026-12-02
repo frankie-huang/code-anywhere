@@ -12,6 +12,14 @@ import os
 from typing import Optional, List
 
 # =============================================================================
+# 项目根目录
+# =============================================================================
+# 从本文件位置向上推导 (config.py -> server -> src -> 根)；realpath 解析
+# symlink，与 src/lib/core.sh 的 readlink -f 物理形态对齐——
+# CODE_ANYWHERE_SERVER_ID 注入与比对两端依赖这一对齐
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+# =============================================================================
 # 默认配置值
 # =============================================================================
 DEFAULT_PERMISSION_REQUEST_TIMEOUT = 600  # 默认 10 分钟
@@ -39,11 +47,7 @@ def _load_env_file() -> dict:
 
     _env_file_cache = {}
 
-    # 获取项目根目录 (src/server -> src -> project_root)
-    server_dir = os.path.dirname(os.path.abspath(__file__))
-    src_dir = os.path.dirname(server_dir)
-    project_root = os.path.dirname(src_dir)
-    env_path = os.environ.get('CODE_ANYWHERE_ENV_FILE') or os.path.join(project_root, '.env')
+    env_path = os.environ.get('CODE_ANYWHERE_ENV_FILE') or os.path.join(PROJECT_ROOT, '.env')
 
     if not os.path.exists(env_path):
         return _env_file_cache
@@ -290,6 +294,15 @@ CALLBACK_PAGE_CLOSE_DELAY = get_close_page_timeout()
 VSCODE_URI_PREFIX = get_config('VSCODE_URI_PREFIX', '')
 
 # =============================================================================
+# IM 平台选择
+# =============================================================================
+
+# 当前 IM 平台（feishu / wechat，默认 feishu）。各平台配置共存于同一
+# .env，切换平台不清理其他平台的配置键（token 类存储也按平台分文件）；
+# 下方的凭证冲突检测按当前平台判定
+IM_PLATFORM = get_config('IM_PLATFORM', 'feishu')
+
+# =============================================================================
 # 飞书 OpenAPI 配置
 # =============================================================================
 
@@ -359,8 +372,12 @@ else:
 IS_CALLBACK_BACKEND = False  # 默认值，webhook 模式或未配置
 
 if FEISHU_SEND_MODE == 'openapi':
-    # 冲突检测：APP 凭据和网关地址不能同时配置
-    if _GATEWAY_URL_RAW and FEISHU_APP_ID and FEISHU_APP_SECRET:
+    # 冲突检测：APP 凭据和网关地址不能同时配置。
+    # 仅当前平台为飞书时生效——FEISHU_* 凭证只对飞书是「单机部署凭证」，
+    # 切到其他平台后残留的飞书键与 GATEWAY_URL 并存是合法的多平台共存，
+    # 不是冲突（残留键保留以便切回，运行时不参与当前平台逻辑）
+    if IM_PLATFORM == 'feishu' and _GATEWAY_URL_RAW \
+            and FEISHU_APP_ID and FEISHU_APP_SECRET:
         raise ValueError(
             "配置冲突: FEISHU_APP_ID/FEISHU_APP_SECRET 与 GATEWAY_URL 不能同时配置。\n"
             "  - 单机部署：只需配置 FEISHU_APP_ID + FEISHU_APP_SECRET\n"

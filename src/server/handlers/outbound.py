@@ -1,8 +1,8 @@
-"""Callback 侧 IM 出站发送（平台无关）
+"""IM 出站门面（平台无关）
 
-Callback 侧主动向 IM 平台发消息/卡片、增删「处理中」标记、创建群聊。
-单机直发还是经网关代发、消息如何构造，全部由 IMAdapter.cb_* 屏蔽——
-业务层只表达「发什么」。
+业务层向 IM 平台发消息/卡片、增删「处理中」标记、创建群聊的统一
+入口，callback 侧业务层与网关侧命令壳共用。单机直发还是经网关代发、
+消息如何构造，全部由 IMAdapter.cb_* 屏蔽——业务层只表达「发什么」。
 """
 
 from typing import Tuple
@@ -12,12 +12,12 @@ from platforms import get_im_adapter
 
 def reply_text(text: str, receive_id: str, message_id: str = '') -> Tuple[bool, str]:
     """回复/发送文本消息，返回 (是否成功, 消息 ID 或错误串)"""
-    return get_im_adapter().cb_reply_text(text, receive_id, message_id)
+    return get_im_adapter().cb_send_message('text', text, receive_id, message_id)
 
 
 def reply_markdown(markdown: str, receive_id: str, message_id: str = '') -> Tuple[bool, str]:
     """回复/发送 markdown 消息，返回 (是否成功, 消息 ID 或错误串)"""
-    return get_im_adapter().cb_reply_markdown(markdown, receive_id, message_id)
+    return get_im_adapter().cb_send_message('markdown', markdown, receive_id, message_id)
 
 
 def add_typing(receive_id: str = '', message_id: str = '') -> None:

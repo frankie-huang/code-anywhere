@@ -45,11 +45,13 @@ from config import (
     GATEWAY_MODE, DEFAULT_CHAT_DIR,
     IS_CALLBACK_BACKEND
 )
+from handlers.http_handler import HttpRequestHandler
 from platforms import get_im_adapter
 from services.card_cache import CardCache
+from services.cooldown import CooldownStore
 from services.request_manager import RequestManager
 from services.ws_registry import WebSocketRegistry
-
+from stores.agent_version_store import AgentVersionStore
 from stores.auth_token_store import AuthTokenStore
 from stores.binding_store import BindingStore
 from stores.directory_store import DirectoryStore
@@ -58,8 +60,7 @@ from stores.group_session_store import GroupSessionStore
 from stores.message_session_store import MessageSessionStore
 from stores.notify_config_store import NotifyConfigStore
 from stores.session_chat_store import SessionChatStore
-
-from handlers.http_handler import HttpRequestHandler
+from utils.concurrency import run_in_background
 
 # =============================================================================
 # 配置 (优先级: .env > 环境变量 > 默认值)
@@ -258,9 +259,10 @@ def run_cleanup_thread():
         if ws_registry:
             ws_registry.cleanup_expired_pending()
 
-    # 低频清理（1小时间隔）：过期数据 + 群聊自动解散
+    # 低频清理（1小时间隔）：过期数据 + agent CLI 版本探测 + 群聊自动解散
     def cleanup_low_freq():
         _cleanup_expired_data()
+        _refresh_agent_versions()
         # 群聊自动解散数据源在 gateway 侧（GroupChatStore + GroupSessionStore），
         # 仅 gateway / 单机部署执行；分离部署的 callback 端没有这两个 store，跳过
         if not IS_CALLBACK_BACKEND:
@@ -270,7 +272,7 @@ def run_cleanup_thread():
     for interval, name, fn in (
         (5, 'high-freq', cleanup_high_freq),     # 断开连接
         (30, 'mid-freq', cleanup_mid_freq),      # 过期 pending 连接
-        (3600, 'low-freq', cleanup_low_freq),    # 过期数据 + 群聊自动解散
+        (3600, 'low-freq', cleanup_low_freq),    # 过期数据 + 版本探测 + 群聊自动解散
     ):
         thread = threading.Thread(target=_cleanup_loop, args=(interval, name, fn), daemon=True)
         thread.start()
@@ -281,14 +283,14 @@ def _cleanup_expired_data():
 
     数据存储过期与清理机制说明：
 
-    | Store                | 文件名                  | 过期时间 | Lazy | 定期 | 说明                     |
-    |----------------------|-------------------------|----------|------|------|--------------------------|
-    | MessageSessionStore  | message_sessions.json   | 7 天     | ✅   | ✅   | 本函数清理                |
-    | SessionChatStore     | session_chats.json      | 30 天    | ✅   | ✅   | 本函数清理                |
-    | DirectoryStore       | directories.json        | 30 天    | ✅   | ✅   | 本函数清理                |
-    | BindingStore         | bindings.json           | 无       | ❌   | ❌   | 需先实现自动续期机制       |
-    | AuthTokenStore       | auth_token.json         | 无       | ❌   | ❌   | 单条记录，每次注册覆盖     |
-    | WebSocketRegistry    | pending_connections     | 90s/10min| ✅   | ✅   | 中频清理（run_cleanup_thread）|
+    | Store               | 文件名                     | 过期时间  | Lazy | 定期 | 说明                           |
+    |---------------------|----------------------------|-----------|------|------|--------------------------------|
+    | MessageSessionStore | message_sessions.json      | 7 天      | ✅   | ✅   | 本函数清理                     |
+    | SessionChatStore    | session_chats.json         | 30 天     | ✅   | ✅   | 本函数清理                     |
+    | DirectoryStore      | directories.json           | 30 天     | ✅   | ✅   | 本函数清理                     |
+    | BindingStore        | bindings.json              | 无        | ❌   | ❌   | 需先实现自动续期机制           |
+    | AuthTokenStore      | auth_token_<platform>.json | 无        | ❌   | ❌   | 单条记录，每次注册覆盖         |
+    | WebSocketRegistry   | pending_connections        | 90s/10min | ✅   | ✅   | 中频清理（run_cleanup_thread） |
 
     本函数清理范围（低频，每 1 小时）：
         - message_sessions.json (7天过期)
@@ -320,6 +322,29 @@ def _cleanup_expired_data():
     platform_cleaned = get_im_adapter().cleanup_expired_data()
     if platform_cleaned > 0:
         logger.info(f"[cleanup] Cleaned {platform_cleaned} expired IM platform entries")
+
+
+def _refresh_agent_versions():
+    """探测各 Agent CLI 的版本号，并将结果写入 AgentVersionStore。
+
+    - 探测时机：服务启动时在后台探测一次，之后每小时探测一次。
+    - 探测范围：AgentVersionStore 已记录的命令，以及所有已启用 Agent 的配置命令。
+    - 探测目的：供调用方根据 CLI 版本选择功能。例如，agents/claude.py 据此判断
+      是否使用原生 PermissionRequest hook。
+
+    由 main.py 调用 agents.get_all_agent_commands() 枚举配置命令，交给 Store 探测。
+    若将本函数移入 AgentVersionStore，Store 就会依赖 agents，而 agents/claude.py
+    已依赖 AgentVersionStore，两者会形成循环依赖。因此将本函数保留在 main.py。
+    """
+    store = AgentVersionStore.get_instance()
+    if not store:
+        return
+    try:
+        from agents import get_all_agent_commands
+        configured = [cmd for cmds in get_all_agent_commands().values() for cmd in cmds]
+        store.refresh_known(configured)
+    except Exception as e:
+        logger.warning("Agent CLI version refresh failed (%s): %r", type(e).__name__, str(e))
 
 
 def _cleanup_group_chats():
@@ -433,13 +458,20 @@ def _run_server():
         2. 清理线程 - 定期清理断开连接和过期 session
         3. HTTP 服务器 - 接收飞书按钮的回调请求
         4. RequestManager - 管理待处理的权限请求
-        5. MessageSessionStore - 维护 message_id 到 session 的映射
-        6. SessionChatStore - 维护 session_id 到 chat_id 的映射
-        7. DirectoryStore - 记录目录使用历史和目录级静音状态
-        8. BindingStore - 维护 owner_id 到 callback_url 的绑定（网关专用）
-        9. AuthTokenStore - 存储网关注册的 auth_token（Callback 后端专用）
-        10. IMAdapter - IM 平台运行时（按 IM_PLATFORM 选择，负责建连与凭据校验）
-        11. AutoRegister - 启动时自动向网关注册（可选）
+        5. CardCache - 卡片状态缓存（回调后更新，内存 TTL）
+        6. CooldownStore - 授权卡片/绑定挑战发送冷却（内存态）
+        7. MessageSessionStore - 维护 message_id 到 session 的映射
+        8. GroupSessionStore - 群聊 chat_id 到活跃 session 的本地路由表
+        9. DirectoryStore - 记录目录使用历史和目录级静音状态
+        10. NotifyConfigStore - 运行时通知配置覆盖
+        11. AgentVersionStore - agent CLI 版本号（agents 层能力分流的数据源）
+        12. BindingStore - 维护 owner_id 到 callback_url 的绑定（网关专用）
+        13. AuthTokenStore - 存储网关注册的 auth_token（Callback 后端专用）
+        14. SessionChatStore - 维护 session_id 到 chat_id 的映射
+        15. GroupChatStore - 群聊维护数据（群名等）
+        16. WebSocketRegistry - WS 隧道连接管理
+        17. IMAdapter - IM 平台运行时（按 IM_PLATFORM 选择，负责建连与凭据校验）
+        18. AutoRegister - 启动时自动向网关注册（可选）
     """
     logger.info(f"HTTP Port: {HTTP_PORT}")
     logger.info(f"Socket Path: {SOCKET_PATH}")
@@ -470,8 +502,13 @@ def _run_server():
     # 初始化 CardCache（用于卡片回调后更新状态）
     CardCache.initialize()
 
-    # 运行时状态目录（以下所有 store 共用）；支持 RUNTIME_DIR 外置，默认项目根 runtime/
-    runtime_dir = get_config('RUNTIME_DIR', os.path.join(project_root, 'runtime'))
+    # 初始化发送冷却（授权卡片/绑定挑战限流，HTTP 与 WS 注册路径共用）
+    CooldownStore.initialize()
+
+    # 运行时状态目录（所有 store 共用）；RUNTIME_DIR 仅支持进程环境外置
+    # （e2e 隔离用）——不读 .env，与 shell 侧 core.sh:77 的固定值一致
+    runtime_dir = (os.environ.get('RUNTIME_DIR')
+                   or os.path.join(project_root, 'runtime'))
 
     # 初始化 MessageSessionStore（用于继续会话功能）
     MessageSessionStore.initialize(runtime_dir)
@@ -489,11 +526,20 @@ def _run_server():
     NotifyConfigStore.initialize(runtime_dir)
     logger.info(f"NotifyConfigStore initialized with runtime_dir={runtime_dir}")
 
+    # 启动时在后台刷新 Agent CLI 版本缓存。
+    AgentVersionStore.initialize(runtime_dir)
+    logger.info(f"AgentVersionStore initialized with runtime_dir={runtime_dir}")
+    try:
+        run_in_background(_refresh_agent_versions)
+    except RuntimeError as e:
+        logger.warning("Could not start Agent CLI version refresh thread: %r", e)
+
     # 初始化 BindingStore（用于网关注册功能）
     BindingStore.initialize(runtime_dir)
     logger.info(f"BindingStore initialized with runtime_dir={runtime_dir}")
 
-    # 初始化 AuthTokenStore（用于存储网关注册的 auth_token）
+    # 初始化 AuthTokenStore（用于存储网关注册的 auth_token，按平台
+    # 分文件；存量迁移在 store 的 _post_init 内完成）
     AuthTokenStore.initialize(runtime_dir)
     logger.info(f"AuthTokenStore initialized with runtime_dir={runtime_dir}")
 
@@ -520,11 +566,8 @@ def _run_server():
         raise
     logger.info("IM adapter initialized: %s", adapter.platform_name())
 
-    # 初始化平台运行时（网关侧建连接 / Callback 侧校验凭据，由 adapter 自行决定）
-    # has_gateway: 配置了网关地址（单机部署也为 True，指向本地网关）；
-    # 与 config.IS_CALLBACK_BACKEND（仅分离部署为 True）不是一回事
-    has_gateway = bool(GATEWAY_URL)
-    if not adapter.initialize_runtime(runtime_dir, has_gateway):
+    # 初始化平台运行时（建连接/校验凭据按部署拓扑自判，见基类）
+    if not adapter.initialize_runtime(runtime_dir):
         raise RuntimeError("IM platform runtime not ready")
 
     # 平台端点预加载：启动期即加载 handlers/<platform> 模块，语法错误

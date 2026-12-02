@@ -4,6 +4,219 @@ All notable changes to this project will be documented in this file.
 
 ## [Released]
 
+### Fixed - 2026-12-01
+
+#### ExitPlanMode 审批回显 updatedInput 时补回 updatedPermissions（始终允许规则被丢）
+
+- **现象**：2026-11-12 的修复让 ExitPlanMode 的 allow 改走 `output_decision_with_updated_input`，但该函数只构造 behavior + updatedInput——用户点「始终允许」时服务端返回的 `updatedPermissions` 规则在 hook 输出里丢失，CLI 收不到待持久化的规则（改走前 `output_decision` 的始终允许分支正常，属该次修复引入的回归）。当前 CLI 对 ExitPlanMode 事件实测不带 `permission_suggestions`，服务端降级为单次 allow，线上暂未触发，但路径已错
+- **修复**：`output_decision_with_updated_input` 增加第三个可选参数，非空时在 decision 内一并输出 `updatedPermissions`（可与 updatedInput 共存，MCP 桥同款形态）；Codex 降级照旧丢弃。两个调用方（AskUserQuestion 回答透传 / ExitPlanMode 回显）统一透传 `RESPONSE_UPDATED_PERMISSIONS`——hook 侧完整转交服务端决策，不按场景裁剪。顺带：多行 printf 格式串改为先拼 decision 再单行输出（与 `output_decision` 同形；加第三个可选字段后原「一字段一占位」的可读性已不成立）
+- **验证**：新增 7 项单测——输出函数层（无规则不多出键 / 有规则两者共存 / Codex 降级 / 含 `$` 与反引号的 updated_input 原样透传）与调用点层（提取 ExitPlanMode 分支片段注入 stub，钉住规则随 updatedInput 传入、非 ExitPlanMode 工具仍走 `output_decision`），变异验证调用点漏传能被抓住；codex 盲评两轮通过。验证到 hook 输出为止，未在真实 CLI 验证规则落盘
+
+### Changed - 2026-11-23
+
+- 飞书 adapter 出站（`cb_*`）统一经网关端点（`_call_gateway`）：单机部署进程内直调端点 handler、分离部署 HTTP 代发，两种部署行为同源。单机部署的可感知变化：`thread` 会话模式下命令回执与通知收进话题详情（原固定主界面，现与分离部署一致）。
+
+### Changed - 2026-11-21
+
+- 权限通知延迟命令 `/notify delay <秒>` 调整为 `/notify permission delay <秒>`，恢复默认相应调整为 `/notify permission delay default`，使命令体现延迟仅作用于权限通知。旧写法已移除，继续发送会收到用法提示。
+- `/notify status` 展示重排：通知模板上移，权限通知延迟紧贴 Hook 开关，Hook 开关改为子列表置底并改用 on/off 标识（与命令输入形态一致）。
+- 飞书侧命令提示与回执统一以 markdown 卡片发送：用法提示中的命令、`/notify status` 的列表等反引号/列表语法真正渲染；会话状态通知（处理中/排队/完成/失败，内嵌 Agent 输出摘要与错误信息）仍为纯文本，避免 Agent 生成内容中的 markdown 语法渲染错乱；卡片发送失败时自动降级文本发送。
+
+### Fixed - 2026-11-21
+
+- 关闭 `UserPromptSubmit` 通知期间，从 IM 新建或继续会话时不再写入一次性去重标记 `skip_next_user_prompt`。重新开启通知后，同一会话的首条终端 prompt 可正常同步到 IM。
+
+  - 服务端在启动 Agent 前读取通知开关，决定是否写入去重标记。CLI 触发 `UserPromptSubmit` 时，hook 再次读取同一开关，决定是否同步 prompt。若恰好在两次读取之间重新开启通知，同一条 prompt 可能在 IM 中重复显示一次。本次接受这一竞态窗口。
+
+### Added - 2026-11-21
+
+- 新增 `/notify <prompt|permission|stop> on|off`，可单独开关 `UserPromptSubmit`、`PermissionRequest` 和 `Stop` 通知。设置从下一次对应事件起生效，可用 `/notify status` 查看。三项默认开启，升级后首次启动服务时会自动迁移旧 `.env` 中的开关设置。
+
+### Fixed - 2026-11-20
+
+- 修复 Shell Hook 读取 JSON 字段时的空值处理。使用 jq 或 Python 时，`json_get` 可区分 `false`、空字符串与缺失字段，`json_get_multi` 在字段缺失时保留其位置。权限响应缺少有效的 `allow` 或 `deny` 决策时回退到终端。
+
+### Refactored - 2026-11-15
+
+#### 会话元数据建档链路重构（set-meta 合并 / 过期口径统一 / 建档接通 / 回退携带链）
+
+- **set-meta 单次落库**：`set_env_overrides` 与 `set_transcript_path` 合并为单一 `set_meta`（单次锁内读改写，值不变跳过写盘），路由收敛为 `/cb/session/set-meta`；hook 侧 `report_session_meta` 上送 env 快照 + transcript 路径 + 建档身份（project_dir/agent_type）
+- **store 过期口径统一「过期即已被清」**：全 store 写侧存在性判定收敛 `_get_session_locked`（锁内 helper，全库唯一物理读在其体内）——过期残档视同无档（建档类新建覆盖、更新类拒绝）；`cleanup_expired` 去掉 muted 豁免（静音档随过期回收，目录静音在复活建档时重新继承）；`list_muted_sessions` / `find_by_prefix` 过滤过期（attach 不再找回过期会话）；PID/队列/Stop 标志同口径（跨过期活进程按不存在处理，有意为之）
+- **set-meta 建档接通**：`create_placeholder` 三路——不存在（含过期）新建占位档（目录静音则出生即静音 born-muted）、存在但缺身份的空档补身份（不判静音，防打回复聊解除的静音）、已有身份跳过；get-chat-id 收敛 `resolve_chat_id_or_create` 单次锁内解析（读 chat_id/muted 与静音继承合一，消除与 set-meta 并发建档的读间隙竞态）；rename 合并时静音状态跟随源记录（Codex 临时 ID 改名竞态防御）
+- **回退 8d8e17d 携带链**：set-meta 建档成身份单一事实源后，`set_last_message_id` 出站锚点的身份携带冗余，五层回退（wechat.sh / gateway / facade / callback / store 回双参无身份建档）
+- **agent_type 覆盖语义**：set-meta 上报的运行类型是权威事实源（hook 从 transcript 路径推断，每事件上报），非空时覆盖已有值——纠正续聊默认值固化与 backfill 错补；project_dir 仍不覆盖（绑定关系由首次建档确定）
+- 根治的问题：终端会话首出站撞配额/网络失败时 transcript_path/env 永久缺失（/copy 不可用、续聊不注入 env）、飞书每天 200+ 条 set-env 500 噪音；多轮 codex 评审收口（竞态锁内消除、补写不判静音、strip 取舍、rename 静音跟随源等）
+
+### Added - 2026-11-12
+
+#### 微信 /ping 探活命令
+
+- 收到配额提醒后恢复推送接收的显式动作。恢复本身无需命令——任何入站消息已在 dispatch 入口重置回复配额（上游按入站计数），/ping 解决的是 UX 缺口：不触发 Agent 会话、不用憋一句没话找话的消息，即获得确认回执「✅ 收到，推送已恢复」（回执本身占 1 条额度，如实计数）
+- 连接级命令：无需会话定位（不引用、无默认会话也可用）、不进 Agent 斜杠透传；仅微信注册（回复配额为微信独有约束），/help 清单自动收录
+
+### Fixed - 2026-11-12
+
+#### ExitPlanMode 审批 allow 附带 updatedInput 回显（规避 Claude Code ≥2.1.199 决策被丢）
+
+- **现象**：Claude Code ≥2.1.199 起，原生 PermissionRequest hook 对 ExitPlanMode 返回的 allow 不带 updatedInput 时被 CLI 直接丢弃（上游 #74256）——终端交互会话点飞书"批准"后 CLI 不消费、停在方案确认菜单，需回终端手动批准；deny 与普通工具（Bash/Edit）的 allow 不受影响。飞书 -p 会话不受影响（当前 2.1.267 < 2.1.268，版本门控挂 MCP 桥，桥侧对 allow 一直自动补 updatedInput）
+- **修复**：`permission.sh` 非 AskUserQuestion 决策输出分支加条件——behavior=allow 且 tool_name=ExitPlanMode 且 `json_get_object` 成功取到 tool_input 时，改调既有 `output_decision_with_updated_input` 原样回显为 updatedInput（提取失败返回 "{}" 时置空回退原路径，行为不变）；其余决策路径零改动。顺带：`output_decision_with_updated_input` 的 codex 降级调用去掉两个占位空串，函数头注释按第二个消费者订正
+- **验证**：真机 A/B 对照（终端会话：基线飞书 allow 送达后 CLI 30s 无消费、终端兜底；补丁后飞书批准即生效）；MCP 通道幂等（桥的 `"updatedInput" not in decision` 判定不二次覆盖）；glm 盲评 + 定向终审两遍，3 项 P3 知情豁免（ExitPlanMode 事件实测无 permission_suggestions、native 解析链不可达、测试覆盖为既有缺口）
+
+### Added - 2026-11-11
+
+#### 微信回复配额影子计数（达上限提醒先行 / 入站重置）
+
+- **背景**：上游规则为「每收到 1 条用户消息约可回复 10 条」，耗尽返回 `ret=-2` 带 `errmsg='prepare failed'`（2026-11-11 直连实测 ×3 一致），用户下次发消息后恢复。此前超限的推送静默丢失，用户既无提示也无恢复引导
+- **实现**：`platforms/wechat_reply_quota.py` 按 `(owner_id, token_fp)` 内存影子计数（重启回满额，失配由上游错误自然兜底）。业务消息始终正常发送、不做本地拦截；计数达到上限时**配额提醒先行占位发出**（后发会被上限拒掉），随后业务片照常发送，超限按普通发送失败处理（Hook 回退终端）；提醒失败只记日志，不影响业务回执；用户入站消息将计数重置满额。注册 ACK / 指引等直发同样计数但不换发提醒（协议文案必须原样发出）
+- **结构**：adapter 提炼 `_push_message` 为唯一发送原语（分片 / 配额计数 / 响应校验单点），`_send_text` 与 `reply_on_stream` 退为薄入口——新增出站路径无法绕过计数与校验。模块头列明「实现边界」：重启清零、并发抢位、直发占位、上游约数、失败不返还、typing 不计数、多进程独立计数
+- **文案**：4 处用户提示「请引用系统的通知消息」改为「请引用会话通知（如任务完成通知）」，未命中提示补「或该消息不可引用」（限额提醒等无锚消息不可引用）
+- **验证**：13 项单测（含按真实上游语义模拟：提醒占第 10 个名额、业务片被拒、跨片停发、入站恢复）+ 全量 699 通过；真机验证 9 条业务送达、第 10 名额为提醒、超限片被上游拒
+
+### Fixed - 2026-11-10
+
+#### MCP 权限桥按部署身份匹配 hook-router（多部署并存下微信会话审批不再静默 deny）
+
+- **现象**：IM 发起的 `-p` 会话经 `--permission-prompt-tool` 走 MCP 桥；approver 取 `settings.json` 中 PermissionRequest 的**第一条**命令，双部署机器上永远绑死第一个部署的 router，被其会话归属过滤 `exit 1` → MCP 翻成 deny fallback，另一部署发起的会话审批静默失败、无卡片
+- **修复**：approver 由自身文件位置反推本部署 router，在条目中按**脚本身份**匹配（命令经 `shlex` 分词，逐词元 `expanduser + realpath` 后与目标等值——符号链接部署、安装/运行两种写法均能命中；`router.sh.bak` 不误撞）；命中则用 settings 命令原样与其 timeout，未命中视为本部署未配置 → 返回既有 deny，不回退其他部署条目；NUL/孤立代理字符按不匹配处理不中断扫描
+- **验证**：真机同一命令修复前 0.6s 秒拒、修复后出微信审批卡并成功回流用户决策；12 项单测（含「本部署条目不在首位仍命中」回归锚点）
+
+### Refactored - 2026-11-10
+
+#### claude_permission_mcp 迁入 agents 并更名
+
+- `handlers/permission_mcp.py` 没有注册任何 `/cb/*` 路由、不是 HTTP handler，唯一运行时消费者是 `agents/claude.py`；迁至 `agents/claude_permission_mcp.py`，`_get_mcp_args` 改为同目录定位
+- 顺带修正平台措辞（MCP 工具描述与 README 的「飞书审批 / Feishu interactive card」→ 平台无关表述）；README / ARCHITECTURE / openspec 规范同步；补启动契约测试（解析 `--mcp-config`，断言脚本路径真实存在且 `--cwd`/`--session-id` 透传）
+- logger 名与 `log/permission_mcp/` 日志目录刻意保留（描述功能而非文件，日志连续）
+
+### Added - 2026-11-10
+
+#### simple 档模板补齐与渲染对齐
+
+- simple 档新增飞书 permission / ask-question 卡片模板与微信 permission / ask_question 文本模板：砍掉项目 / 时间行、分隔线与恢复会话尾行（微信标题保留工具名与会话 ID），保留核心内容与操作按钮（权限详情与决策按钮、问答表单为功能本体）；未覆盖的消息类型按目录级联回退默认档
+- 微信 Stop 正文段间补 `---` 分隔（对齐飞书卡片各段间的 hr），单段不插入
+- `/notify template` 回执补充模板目录提示（空行分段），告知自定义档位的落地位置
+
+### Added - 2026-11-09
+
+#### 通知模板档位（`/notify template`，支持自定义档位名）
+
+- 渲染层目录级联：`{模板目录}/{档位}/{同名文件}` 存在则使用，否则回退默认档——档位按消息类型增量覆盖，目录未建亦回退；两平台（飞书卡片 / 微信文本）同机制
+- 内置 simple Stop 模板随档位机制一并提供：`templates/feishu/simple/stop-card.json`（简版完成卡）、`templates/wechat/simple/stop.txt`（简版完成文本）
+- 三态语义：未配置或清除 = 默认档；任意自定义名 = 同名子目录；目录未建回退默认（建目录即生效）
+- 档位名限 `[A-Za-z0-9_-]+`（防路径穿越），`default` 为保留名（清除命令专用），解析层 / 端点 / store 三层校验；端点与 store 增加 isinstance 守卫，防 null / true / 123 被 `str()` 转成合法名
+- per-user 配置：`NotifyConfigStore` 落 `template` 键，hook 渲染侧直读 `runtime/notify_config.json`（零 RPC）
+
+### Fixed - 2026-11-08
+
+#### 终端会话建档补全 project_dir / agent_type
+
+- 微信终端发起的会话记录由 `set_last_message_id` 被动建档，缺 `project_dir` / `agent_type`，目录静音继承等按目录判定的功能失效；改为在建档点写入两个字段，微信链路透传
+- 已存在记录只更新锚点、不覆盖字段；过期记录拒绝更新（不复活过期绑定）
+
+### Added - 2026-11-06
+
+#### 微信命令体系 markdown 化与渲染归壳
+
+- `/help` 四块列表渲染对齐飞书，命令文案同源；命令回执统一走 markdown 通道、用法提示加反引号、users / notify 查询列表化
+- `/mute list` 渲染归壳：微信侧以 markdown 分组列表对齐飞书卡片，核心退为三路分流（目录参数 / 显式 session-id / 无参当前会话），列表渲染由平台壳拦截
+
+### Added - 2026-11-05
+
+#### 微信斜杠命令壳与 notify / users 命令
+
+- 七个斜杠命令一次写全，事件入口前置拦截（优先于业务路由），编排复用 `command_core`
+- notify / users 命令与 Agent 斜杠命令透传：入口分流对齐飞书，编排下沉 `command_core`；微信审批决策命名消歧（`COMMAND` → `DECISION`）
+
+### Refactored - 2026-11-05
+
+#### 命令域核心提炼（`services/command_core.py`）
+
+- B 批：命令解析、定位协议、stop / copy / mute 编排下沉；C 批：`/new` 继承编排 `resolve_command_with_inheritance` 下沉
+- stop-copy 行为统一：提前拒绝时如实报错不误报，会话定位收敛为 `resolve_quoted_session` 三态
+- 文案断言与提炼前飞书行为逐字一致，`test_command_core` 钉住回退基线
+
+### Added - 2026-11-03
+
+#### 向导支持默认聊天目录；微信 typing 与出站代发
+
+- `setup_init` 原「权限请求」小节扩展为「会话与权限默认值」：新增 `DEFAULT_CHAT_DIR` 可选输入（校验 `expanduser` 后为绝对路径——不存在的用户名前缀会被原样返回、变相成相对路径），空输入 = 未配置
+- 微信 typing 进度指示在分离部署下经网关代发；`handlers/wechat/send.py` 更名 `gateway.py`
+
+### Fixed - 2026-11-03
+
+#### 微信 cb_* 出站分流（分离部署经网关代发）
+
+- 分离部署下 callback 进程不持有 iLink 流，`cb_*` 直发必然 `no active stream`；改为经 `gateway_client` 调网关 `/gw/wechat/send` 代发，对齐飞书 `_standalone_service` 分流
+
+### Added - 2026-10-20
+
+#### 会话归属过滤：多部署并存/目录拷贝防 hook 串台
+
+- **背景**：同机多部署（典型为整目录拷贝）并存时，hook 注册与发起会话的服务可能不属于同一部署——A 服务发起的会话在 B 部署的 hook 侧触发，权限审批/完成通知串到 B 的飞书 owner。socket 路径配置值作服务身份在拷贝场景无区分力（`.env` 同拷或同默认值时恒等）
+- **实现**：`launch_agent` 向 agent 子进程注入 `CODE_ANYWHERE_SERVER_ID`（= 服务部署根物理路径）；`hook-router.sh` 解析事件后与本地 `PROJECT_ROOT` 比对，非本服务会话：PermissionRequest 以 exit 1 回退终端（对齐 `HOOK_PERMISSION_ENABLED=false` 分支契约），其余事件 exit 0 静默跳过（置于会话元数据上报之前，他人会话不写入本服务 session 记录）；无标记（手动终端会话）不拦截、行为不变。与 start-server.sh 的 is_running 命令行归属判定同一设计语言：部署根物理路径天然区分拷贝目录
+- **配套**：`config.py` 提炼模块级 `PROJECT_ROOT`（realpath 解析 symlink，与 core.sh 的 readlink -f 物理形态对齐，注入与比对两端依赖这一对齐），`_load_env_file` 复用（.env 物理位置不变）
+- **根治环境劫持**：core.sh 的 `PROJECT_ROOT` 从「环境有值就沿用 + export」改为一律按脚本自身位置推导、不进环境——start-server.sh 链上 export 的主部署路径会随 launch_agent 注入 agent/hook 环境，其他部署拷贝的 hook 脚本 source 自己的 core.sh 时捡到注入值，写错日志目录且归属比对恒等（实测双部署双发、两份日志同写主目录的根源）。已验证全仓无子进程经环境读该变量（Python 侧零消费者，`stop.sh`/`user_prompt.sh` 的引用仅为头部前置条件注释），同进程 source 与 fork 子 shell 消费者不依赖 export
+- **验证**：归属过滤四分支实测（外来标记 PermissionRequest→exit 1 / Stop→exit 0、本服务标记正常路由、无标记完整原行为）；`os.path.realpath` 与 `readlink -f` 对同一 symlink 输出一致；注入环境实测（`env PROJECT_ROOT=/wrong` source core.sh 仍自算正确值）；glm 终审 P1（裸 exit 0 语义）经裁决改为事件感知 exit，P3 三项分别修复（无效 pop、头部流程注释）/豁免（main.py:74 同语义推导）
+- **已知边界**：`telemetry/utils.get_project_root()`（abspath）与 `main.py:74` 局部推导的同语义统一留独立批次（realpath 化涉及 runtime_dir 落点形态，非纯等价）；core.sh 的 `PYTHON3`/`_PYTHON3_VALIDATED` 存在同款「沿用 + export」结构（仅多部署且解释器配置不同时有漂移风险，无消息串台影响，无环境消费者），留后续批次；服务重启前 launch_agent 仍为旧代码不注入标记 → hook 全放行，与现状一致
+
+### Fixed - 2026-10-20
+
+#### Claude Code 2.1.268+ 权限审批双发（双卡）
+
+- **现象**：CLI 升级 2.1.268+ 后（上游修复 "PermissionRequest hooks not firing in `--print` mode"），飞书会话每次权限审批触发两条 PermissionRequest、发两张卡——原生 hook 与 `--permission-prompt-tool` MCP 桥双通道并发（官方竞态语义，先出决策者生效），用户点卡后另一条通道进程被静默杀掉、卡片悬挂
+- **修复**：按 CLI 版本分流单通道——`agents/claude.py` 判定 `claude --version` ≥ 2.1.268 时不挂 MCP 桥（直连原生 hook），旧版本保持原有 MCP 桥链路；探测/解析失败保守回退 MCP 桥
+- **新增 `AgentVersionStore`**（stores/）：agent 命令 → CLI 版本号持久化（claude/codex 通用，`parse_version` 扫描制兼容 `codex-cli 0.163.0` 形态）。低频定期探测（main.py `_refresh_agent_versions`，范围 = 已记录命令 ∪ 各启用 agent 全部配置命令，随 `ENABLED_AGENTS`/`CLAUDE_COMMAND` 配置自动扩展）+ 读 miss 补探 + 7200s 超龄兜底，CLI 升降级最迟一个低频周期自愈，无需重启服务
+- **验证**：27 个单测（版本解析边界/store 读写往返与超龄/探测写回/补探编排/门控分流）；真机探测 claude `(2,1,268)`、codex `(0,163,0)` 落盘正确。调研记录见 `docs/design/NATIVE_PERMISSION_HOOK_INVESTIGATION.md`
+- **注意**：原生通道的 allow 决策生效性已真机验证通过（2026-10-19，四决策生效性与持久化）
+
+### Added - 2026-10-19
+
+#### 微信平台支持（add-wechat-platform）
+
+- **iLink 协议接入**：扫码登录（setup_init 向导，含部署模式选单与 /bind 激活提示）、多流消息监听（每 (owner, token) 一条流，挑战/正式角色由 primary 指纹推导，token 全局唯一占用）、消息收发（UTF-8 字节三级分片、5 分钟去重窗、context_token 二级凭据、回复配额处理）
+- **/bind 注册授权**：首绑与换绑凭 `/bind` 消息裁决凭据归属（与飞书卡片授权共用同一注册骨架）；9 分钟等待窗口、新鲜度谓词防历史重放、超时按在位健康分流、同 token 抢注告知
+- **消息链路**：message_id 引用精确路由 + 无引用默认会话分流、问卷编号协议答案解析（复用平台无关 AskUserQuestion 共享模块）、审批 `y/n/a/s` 文本决策、权限/Stop/AskUserQuestion 文本通知模板（src/templates/wechat/）
+- **文档**：产品行为基准 `docs/wechat_registration_behavior.md`（场景矩阵/时序规则/日志断言）与设计文档 `docs/design_token_listener_unification.md`（多流模型/四不变量/终态链）入库
+
+### Refactored - 2026-10-19
+
+#### IM 平台抽象层与注册链路统一
+
+- `needs_authorization` 二分退役：飞书卡片与微信挑战经同一 `start_ws_authorization` 挂点发起；飞书 approved 完成路径收敛至通用链（complete/ack/abort + 结果码化收尾）；WS 授权编排独立为 `services/ws_authorization.py`；CooldownStore 从 ws_registry 拆分；im_token 退役（凭据随注册内存流转，binding 不落盘）；AskUserQuestion 解析提炼为平台无关共享模块（飞书渲染零变化）
+
+### Fixed - 2026-10-19
+
+#### 配置与初始化健壮性
+
+- config 凭证网关冲突检测按 IM_PLATFORM 分流（多平台残留键合法共存）；auth_token 按 IM_PLATFORM 分文件（多平台切换互不覆盖）；EnvManager.save 原子化（.env 写坏不再截断原文件）；init 端口占用检测三态化（连接超时/异常保守视为占用，防误判可用导致启动 bind 失败）
+- `RUNTIME_DIR` 不再从 `.env` 读取（仅进程环境变量，e2e 隔离用），消除与 shell 侧 `core.sh` 固定值的两进程目录不一致
+
+### Fixed - 2026-10-07
+
+#### Stop 卡片 at 标签吃进非飞书形状的残留 sender_id
+
+- **现象**：`launch_agent` 把启动会话时的平台 sender_id 注入 `CODE_ANYWHERE_SENDER_ID`，hook-router.sh 捕获为 `SENDER_USER_ID` 供 Stop 卡片 at 提问者。IM_PLATFORM 切换（如 wechat 切回 feishu）后，运行中的会话子进程仍持有旧平台的 sender_id（形如 `xxx@im.wechat`），飞书侧会渲染出 `<at id=xxx@im.wechat>` 这类非法标签
+- **修复**：`_build_at_user_tag`（src/lib/feishu.sh）对含 `@` 的 sender_id 按「未提供」处理，走 `resolve_at_target` 的默认分支（at 配置 / owner）。形状校验放在飞书平台侧而非平台无关的 `resolve_at_target`——「什么是飞书 id 形状」是平台知识；飞书 open_id/user_id/union_id 均不含 `@`，无误伤。日志截取前 16 字符留痕
+- **验证**：`bash -n` 通过；含 `@` 值回退默认 owner、合法 `ou_` id 照常透传、无参调用不受影响
+
+### Fixed - 2026-10-01
+
+#### Stop 卡片答复重复：supplement 补全管道被 jq -R 切坏多字节字符
+
+- **现象**：Stop 卡片出现两段几乎全同的答复，长度差 1～3 个字符，前段在差异处显示 U+FFFD 乱码（如「核心机制」的「机」变 3 个替换符），后段干净。2026-09-24 起多起实测（会话 46982581 / bee4cfa7 等）
+- **根因**：`supplement_last_message`（src/hooks/stop.sh）经 `printf '%s\n%s\n%s' | jq -R -s` 管道传入 response_json 与 last_assistant_message。本机 jq 的 raw-stdin 路径在特定输入长度处把多字节字符按块边界切碎、各孤立字节替换为一个 U+FFFD（字节级实证：「机」`e6 9c ba` 完好落在文件里，python 解析完好，同文件经 `jq -R -s` 读入后变 3 个 U+FFFD、净 +2 字符）。污染只发生在 texts 内容上 → 幂等比较 `texts[-1] ≠ last_msg` 判「不同」→ 追加干净版 → 两段重复且前者乱码。触发概率取决于拼接后输入的总长度与多字节字符的位置对齐（长度踩中才坏），故偶发且跨会话
+- **排查记录（推翻前期错误归因）**：初期归因为「Agent 流式落盘 transcript 时切坏多字节字符、提取器读到坏快照」——DIAG2 码点级诊断证明提取输出全程干净（`bad=0`）、transcript 终版与 stdin 的 last_assistant_message 逐字节完好，FFD 只在 supplement 的 jq 管道内产生；据此也修正了「无 Retry 日志 = 旧代码执行」的判据（提取干净时新代码同样首次命中无重试），此前记录的「旧代码执行之谜」实为该误判
+- **修复**：supplement 的 jq 追加分支通过 stdin 正常解析 response_json，last_assistant_message 则用 `--rawfile` 读取 Bash 进程替换管道；空响应兜底同样用 `--rawfile` 读取消息并由 jq 序列化（该分支原为 `json_escape` 手工拼接 JSON，注释写明「此路径几乎不可达」，控制字符风险未覆盖——`last_assistant_message` 含 ESC 时拼出的畸形 JSON 会让下游 `build_response_content` 解析失败、正文全丢，一并改为解析器序列化）。Python 追加分支也分别读取 stdin JSON 和原始文本管道，移除分隔符；空响应兜底从 stdin 读取消息并序列化。大文本不经过 argv 或环境变量，不设 30000 字符门槛，仍按全文精确比较、补全后再由展示层截断。
+- **回砍（评审裁决）**：前批暂存的提取器 U+FFFD 元素过滤整体撤回——其靶子「transcript 含坏快照」已被实证推翻（提取输出全程干净），而副作用真实：正文合法引用替换符时整段被删且 last_assistant_message 只能补回末段（thinking 永久丢失）。保留其中的 Codex jq 分支 `{}` 语义修正——它与过滤无关，修的是既有的三态退出码漂移（stdout 格式命中但无内容时，null 被当「非本格式」回落 python，`JSON_HAS_PYTHON3=false` 环境落到 return 1，python 可用时却是 2），由 `test_codex_stdout_empty_exits_two_without_python` 钉住
+- **抽库获得测试入口（行为零变化）**：`supplement_last_message` 从自执行的 hooks/stop.sh 迁至 lib/transcript.sh（stop.sh 经既有 source 引入，调用点不变）——函数原先无常规单测入口，CHANGELOG 2026-09-14 与 TODO 均留档「抽函数体 + stub 验证对文本变化敏感，常规化需先抽库」，本批完成该排期并顺势补齐回归测试
+- **验证**：构造中文字符位于约 4 KiB 读取边界的样本，确认旧管道产生 U+FFFD 并重复追加，修复后保留一段完好文本；jq-only/Python 两分支覆盖追加、幂等、首尾空白保留、分隔符内嵌、ESC 控制字符兜底、合法 U+FFFD 保留、超长 thinking 及 700 KB 中文/emoji 答复补全与兜底；新增 `tests/test_transcript_supplement.py` 5 例钉入仓库（长中文幂等 fixture 的字节布局经扫描固化，旧写法回归时必失败；ESC 空响应兜底；追加/空白归一化/纯空白），双分支等价，无 jq 环境自动只跑 python 分支。全量 229 过
+
+### Added - 2026-09-19
+
+#### AskUserQuestion 解析层提炼为平台无关共享模块
+
+- questions → 带编号中立选项集的公共解析函数从 `feishu.sh:build_ask_question_card` 内嵌 Python 提炼至 `shared/ask_question.py`；飞书渲染零变化（逐字节一致验证），微信文本模板复用同一解析（渲染带编号选项）。单测钉住多题、单选+custom、特殊字符各态（d03d8ec）
+
 ### Fixed - 2026-09-14
 
 #### Stop 竞态补全在有 jq 的机器上完全空转
@@ -60,6 +273,33 @@ All notable changes to this project will be documented in this file.
 - **已知边界**：① codex queue 异步机制固有——turn 失败无感知（queue 路径没有进程退出码信号源）、终端关闭时消息滞留 `queue_1.sqlite` 下次 resume 补投且时机不可控；② 多消息回显——`skip_next_user_prompt` 为单布尔，锁冲突期间连发多条飞书消息时第二条起会被回显（规避：等 📌 回执后再发下一条；根治需标志改计数，涉及 hook 链路共享状态，另立项）；③ 降级投递跑在异步回调内，`_check_and_monitor` 先于投递结果返回 completed（"callback 负责最终通知"契约的既有形态，queue 失败仍会正确送达原错误通知，不吞错）；④ queue 命令未走 `prepend_env_overrides`（env 快照对不执行 turn 的 queue 无作用点；已兼容 `CODEX_ARGS_TEMPLATE`，wrapper 配置可用）
 - **特征匹配收窄**（评审采纳）：只保留精确特征 `already has an active writer`（真实撞锁错误全文取自 `~/.codex/logs_2.sqlite` 实录），弃用宽前缀 `thread-store conflict` 单独匹配——若未来出现非 writer 的 thread-store 冲突（如 store 损坏），误判为锁冲突会把消息投进无消费者的队列静默滞留，破坏「锁冲突 ⟺ 队列有人消费」的自洽性
 - **验证**：新增 `tests/test_codex_queue_fallback.py` 16 例（真实错误命中、宽前缀单独出现不命中、prompt 含引号换行的 quoting round-trip、debug 脱敏、能力声明正反例、wrapper 模板组装、try_queue_fallback 四种回落分支与投递成功分支，mock subprocess.run 不真调 CLI），全量 172 过（含 4 例 e2e，非 e2e 为 168）；另以模拟锁冲突错误端到端验证降级真实执行 `codex queue` 且消息落入 `~/.codex/queue_1.sqlite`。代码评审两轮（codex 一轮、另一 agent 一轮）：异步回调时序与"回调内同步≠调用链同步"的契约问题经复核确认，与仓库既有双重 drain 权衡同类，按已知边界留档；特征收窄与补测为第二轮评审采纳项
+
+### Added - 2026-09-04
+
+#### 平台抽象层补全：setup_gateway 注册后初始化钩子
+
+- **背景**：凭据存放形态决定网关侧建 IM 连接的时机——飞书的 APP_ID/SECRET 配在网关 `.env`，启动时即可建客户端；微信的 bot_token 由扫码登录换取、只存在于 callback，网关要等注册送来 im_token 才能建 iLink 客户端。本钩子把初始化时机从「服务启动」推迟到「注册完成」
+- **新接口** `IMAdapter.setup_gateway(owner_id)`（默认 no-op——续期路径对所有平台都会走到，飞书不实现属正常）：实现时从 BindingStore 读凭据（唯一真源：授权卡片路径的 binding_params 已被脱敏，从 params 传会在该路径丢凭据）
+- **调用点与顺序**：HTTP 侧在 `_complete_registration` 的 upsert 成功后；WS 侧在 ack 落盘成功**且** promote 成功后——promote 必须先于 setup，Long-Poll 收到的消息要经隧道转发，隧道未升级先收会丢消息
+- **取舍**：WS 落盘失败仅记日志不阻断 promote（promote 管当前连接的内存态鉴权、链路自洽，落盘失败只影响重启后的恢复且有重注册自愈）；强一致方案（失败通知客户端并断开）记录为免授权启用前 release blocker
+- **测试**：`test_direct_registration.py` 补 9 例（默认 no-op、upsert/notify/promote 失败不调、setup 异常不影响注册、promote 先于 setup 的顺序断言）
+
+#### 平台抽象层补全：免授权注册路径（needs_authorization）
+
+- **新接口** `IMAdapter.needs_authorization()`（默认 True）：扫码登录即验证身份的平台返回 False，注册跳过授权卡片，binding_params 服务端直达。返回 False 的平台承担 owner_id 与凭据的归属验证职责（`/cb/check-owner` 反向验证问的是注册方自己提供的 callback URL，恶意 callback 可自答）——契约写入 docstring，启用前置记录于 ROADMAP release blocker
+- **HTTP 注册**按「是否需要人工确认」分流：续期与免授权平台走 `_complete_registration` 直发（notify 确认后 upsert 两阶段）
+- **WS 侧**抽 `_ws_auth_handshake` 供续期与免授权 direct auth 共用（binding_params 服务端暂存，凭据不经卡片往返）
+- **顺带修复**（WS 续期既有缺陷）：`get_auth_secret` 为空时不再用空密钥生成 token（空密钥 token 任何人可伪造），改为关闭连接拒绝注册——与 HTTP 路径检查对齐；这是本批唯一改变飞书行为的点，仅影响密钥缺失的异常配置（从带病静默运行变显式拒绝）
+- **测试**：`tests/test_direct_registration.py` 9 例（默认 True、免授权直发/换绑、notify 失败不落盘、飞书路径不变、握手序列、空密钥拒绝）；飞书正常路径行为零变化
+
+#### 平台抽象层补全：im_token 会话凭据链（为免静态密钥平台铺路）
+
+- **背景**：v2 建立的 `IMAdapter` 抽象按「免授权平台接入时再引入」有意推迟了凭据链；现以 wechat-v3 分支为参考消费者补全，接入微信时抽象层可零改动
+- **新接口** `IMAdapter.get_im_token()`（可选档，默认空串）：无静态应用密钥的平台（如微信 iLink bot_token）注册时随 binding_params 把会话凭据上送网关，供 `get_auth_secret` 与网关侧 API 客户端使用；飞书不覆盖、全链空转
+- **数据链**：`build_binding_params` 经 adapter 附带（非空才并入）→ `extract_binding_params` 提取（首位键，含非字符串类型守卫）→ `binding_store.upsert` 落盘（非空写入 / 未传保留旧值，与 group_* 同语义）
+- **卡片脱敏**：授权卡片是发给用户的消息，按钮 value 随卡片明文下发，`_card_safe_binding_params` 在写入 value 前剔除凭据字段（HTTP / WS 两条授权路径共用）
+- **测试**：`tests/test_im_token_chain.py` 9 例（组装空转/附带、提取含四种非法类型、落盘写入/保留、卡片脱敏）
+- 飞书行为零变化
 
 ### Refactored - 2026-09-01
 
@@ -124,8 +364,6 @@ All notable changes to this project will be documented in this file.
 - **修复**：`FeishuAPIService` 新增 `reply_or_send_card / reply_or_send_text / reply_or_send_post` 封装，reply 失败时记录 warning 并降级为按 `receive_id` 发送新消息。全部 12 处 `if reply_to: reply_xxx else: send_xxx` 分支统一收敛到该封装：`/gw/feishu/send`（card/text/post 及卡片失败的文本降级，4 处）、网关内部通知（`_send_text_message`、目录选择/帮助/状态/群列表/静音卡片，6 处）、callback 侧 outbound（`reply_feishu_text` / `reply_feishu_markdown` 单机路径，2 处）
 - **降级形态**：降级消息不丢，但会脱离线程关联、直接出现在群聊主界面——原 reply 带 `reply_in_thread=True`（收进话题、不刷群聊）的场景，降级后会刷到主界面，权限审批卡片这类形态变化明显。这是 send 新消息没有话题概念的固有限制，不做进一步补偿
 - **取舍**：以真实 API 结果为准而非本地 `MessageSessionStore` 预判——store 过期/被清不代表消息不可回复，误判会把本可成功的 reply 降级。代价是坏场景下多一次注定失败的 API 调用，及 reply 超时但服务端实际成功时极小概率的重复消息
-
-### Fixed - 2026-08-15
 
 #### 服务优雅关闭在 stop/restart 路径下不生效
 

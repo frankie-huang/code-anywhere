@@ -1,0 +1,141 @@
+{
+  "msg_type": "interactive",
+  "card": {
+    "schema": "2.0",
+    "config": {
+      "update_multi": true,
+      "style": {
+        "text_size": {
+          "normal_v2": {
+            "default": "normal",
+            "pc": "normal",
+            "mobile": "heading"
+          }
+        }
+      }
+    },
+    "header": {
+      "template": "indigo",
+      "title": {
+        "tag": "lark_md",
+        "content": "{{at_user}}🤔 请回答以下问题"
+      },
+      "padding": "12px 8px 12px 8px"
+    },
+    "body": {
+      "direction": "vertical",
+      "elements": [
+        {
+          "tag": "form",
+          "name": "ask_question_form",
+          "elements": [
+            {{ask_question_form_elements}},
+            {
+              "tag": "column_set",
+              "flex_mode": "stretch",
+              "horizontal_spacing": "10px",
+              "horizontal_align": "left",
+              "margin": "12px 0px 0px 0px",
+              "columns": [
+                {
+                  "tag": "column",
+                  "width": "auto",
+                  "elements": [
+                    {
+                      "tag": "button",
+                      "name": "submit_answer",
+                      "text": {
+                        "tag": "plain_text",
+                        "content": "提交回答"
+                      },
+                      "type": "primary_filled",
+                      "size": "medium",
+                      "width": "fill",
+                      "form_action_type": "submit",
+                      "behaviors": [
+                        {
+                          "type": "callback",
+                          "value": {
+                            "action": "answer",
+                            "request_id": "{{request_id}}",
+                            "owner_id": "{{owner_id}}"
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "tag": "column",
+                  "width": "auto",
+                  "elements": [
+                    {
+                      "tag": "button",
+                      "name": "deny_answer",
+                      "text": {
+                        "tag": "plain_text",
+                        "content": "拒绝回答"
+                      },
+                      "type": "danger",
+                      "size": "medium",
+                      "width": "fill",
+                      "form_action_type": "submit",
+                      "behaviors": [
+                        {
+                          "type": "callback",
+                          "value": {
+                            "action": "deny",
+                            "request_id": "{{request_id}}",
+                            "owner_id": "{{owner_id}}"
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "tag": "column",
+                  "width": "auto",
+                  "elements": [
+                    {
+                      "tag": "button",
+                      "name": "interrupt_answer",
+                      "text": {
+                        "tag": "plain_text",
+                        "content": "拒绝并中断"
+                      },
+                      "type": "danger_filled",
+                      "size": "medium",
+                      "width": "fill",
+                      "form_action_type": "submit",
+                      "behaviors": [
+                        {
+                          "type": "callback",
+                          "value": {
+                            "action": "interrupt",
+                            "request_id": "{{request_id}}",
+                            "owner_id": "{{owner_id}}"
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "div",
+          "text": {
+            "tag": "plain_text",
+            "content": "允许只回答部分问题，未回答的将留空。提交后不可重新修改，请确认后再提交。",
+            "text_size": "notation",
+            "text_align": "left",
+            "text_color": "grey"
+          }
+        }
+      ]
+    }
+  }
+}

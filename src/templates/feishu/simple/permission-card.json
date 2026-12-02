@@ -1,0 +1,50 @@
+{
+  "msg_type": "interactive",
+  "card": {
+    "schema": "2.0",
+    "config": {
+      "update_multi": true,
+      "style": {
+        "text_size": {
+          "normal_v2": {
+            "default": "normal",
+            "pc": "normal",
+            "mobile": "heading"
+          }
+        }
+      }
+    },
+    "header": {
+      "template": "{{template_color}}",
+      "title": {
+        "tag": "lark_md",
+        "content": "{{at_user}}🙋 请求使用 **{{tool_name}}** 工具"
+      },
+      "padding": "12px 8px 12px 8px"
+    },
+    "body": {
+      "direction": "vertical",
+      "elements": [
+        {{detail_elements}}
+        {
+          "tag": "column_set",
+          "flex_mode": "stretch",
+          "horizontal_spacing": "10px",
+          "horizontal_align": "left",
+          "columns": {{buttons_json}},
+          "margin": "0px 0px 0px 0px"
+        },
+        {
+          "tag": "div",
+          "text": {
+            "tag": "plain_text",
+            "content": "{{footer_hint}}",
+            "text_size": "notation",
+            "text_align": "left",
+            "text_color": "grey"
+          }
+        }
+      ]
+    }
+  }
+}

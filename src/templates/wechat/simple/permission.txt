@@ -1,0 +1,3 @@
+🔧 {{tool_name}} 权限审批 `[{{session_id}}]`
+
+{{body}}

@@ -80,7 +80,7 @@ _tool_config_get() {
     local path="tools.${tool_name}.${field_path}"
 
     # 使用 json_get 统一解析
-    json_get "$TOOLS_CONFIG_CACHE" "$path"
+    json_get "$TOOLS_CONFIG_CACHE" "$path" || return 1
 }
 
 # =============================================================================
@@ -94,11 +94,11 @@ tool_get_color() {
     local tool_name="$1"
     local color
 
-    color=$(_tool_config_get "$tool_name" "color")
+    color=$(_tool_config_get "$tool_name" "color") || color=''
 
     if [ -z "$color" ]; then
         # 默认颜色
-        color=$(_tool_config_get "_defaults.unknown_tool" "color")
+        color=$(_tool_config_get "_defaults.unknown_tool" "color") || color=''
         echo "${color:-grey}"
     else
         echo "$color"
@@ -116,8 +116,8 @@ tool_get_field() {
     local tool_name="$1"
     local field
 
-    field=$(_tool_config_get "$tool_name" "input_field")
-    echo "${field:-}"
+    field=$(_tool_config_get "$tool_name" "input_field") || field=''
+    echo "$field"
 }
 
 # =============================================================================
@@ -131,11 +131,11 @@ tool_get_detail_template() {
     local tool_name="$1"
     local template
 
-    template=$(_tool_config_get "$tool_name" "detail_template")
+    template=$(_tool_config_get "$tool_name" "detail_template") || template=''
 
     if [ -z "$template" ]; then
         # 默认模板
-        template=$(_tool_config_get "_defaults.unknown_tool" "detail_template")
+        template=$(_tool_config_get "_defaults.unknown_tool" "detail_template") || template=''
     fi
 
     echo "$template"
@@ -152,11 +152,11 @@ tool_get_rule_template() {
     local tool_name="$1"
     local template
 
-    template=$(_tool_config_get "$tool_name" "rule_template")
+    template=$(_tool_config_get "$tool_name" "rule_template") || template=''
 
     if [ -z "$template" ]; then
         # 默认模板
-        template=$(_tool_config_get "_defaults.unknown_tool" "rule_template")
+        template=$(_tool_config_get "_defaults.unknown_tool" "rule_template") || template=''
     fi
 
     echo "$template"
@@ -186,20 +186,18 @@ tool_format_detail() {
     template=$(tool_get_detail_template "$tool_name")
 
     # 提取字段值
-    local field_value
+    local field_value=''
     if [ -n "$field_name" ]; then
-        field_value=$(json_get "$tool_input_json" "tool_input.${field_name}")
+        field_value=$(json_get "$tool_input_json" "tool_input.${field_name}") || field_value=''
     fi
-
-    field_value="${field_value:-}"
 
     # 检查是否需要截断
     local limit_length
-    limit_length=$(_tool_config_get "$tool_name" "limit_length")
+    limit_length=$(_tool_config_get "$tool_name" "limit_length") || limit_length=''
 
     if [ -n "$limit_length" ] && [ "$limit_length" -gt 0 ] 2>/dev/null && [ ${#field_value} -gt "$limit_length" ]; then
         local suffix
-        suffix=$(_tool_config_get "$tool_name" "truncate_suffix")
+        suffix=$(_tool_config_get "$tool_name" "truncate_suffix") || suffix=''
         field_value="${field_value:0:$limit_length}${suffix}"
     fi
 
@@ -219,7 +217,7 @@ tool_format_detail() {
 
     # 检查是否有 description 字段
     local description
-    description=$(json_get "$tool_input_json" "tool_input.description")
+    description=$(json_get "$tool_input_json" "tool_input.description") || description=''
     if [ -n "$description" ]; then
         result="${result}\\n**描述：** ${description}"
     fi
@@ -247,7 +245,7 @@ tool_format_rule() {
     # 提取字段值
     local field_value=""
     if [ -n "$field_name" ]; then
-        field_value=$(json_get "$tool_input_json" "tool_input.${field_name}")
+        field_value=$(json_get "$tool_input_json" "tool_input.${field_name}") || field_value=''
     fi
 
     # 空值时使用 * 作为通配符

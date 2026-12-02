@@ -11,7 +11,6 @@ notify_register_callback（与 register.py 共用）。
     - 卡片构建: _build_authorization_card / _build_register_status_card
     - 卡片发送: _send_authorization_card（HTTP 路径）/ _send_ws_authorization_card（WS 路径）
       / _notify_admin_of_registration（管理员通知）
-    - 身份查询: get_bot_open_id
     - HTTP 授权结果（卡片回调入口）: handle_authorization_decision / handle_register_unbind
     - WS 授权发起（ws_handler 调用）: handle_ws_registration / handle_ws_rebind_registration
     - WS 授权结果（卡片回调入口）: handle_ws_authorization_approved /
@@ -22,9 +21,24 @@ import json
 import logging
 from typing import Any, Dict, Optional
 
+from platforms import get_im_adapter
 from utils.ws_protocol import ws_send_text
 
 logger = logging.getLogger(__name__)
+
+# 凭据字段不进卡片：授权卡片是发给用户的消息，按钮 value 随卡片明文
+# 下发（客户端可见、可抓包），binding_params 里的会话凭据必须在写入
+# value 前剔除（HTTP 和 WS 两条授权路径共用）
+_CARD_UNSAFE_BINDING_KEYS = ('im_token',)
+
+
+def _card_safe_binding_params(binding_params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """剔除不可出现在授权卡片 value 中的凭据字段"""
+    safe = dict(binding_params or {})
+    for key in _CARD_UNSAFE_BINDING_KEYS:
+        safe.pop(key, None)
+    return safe
+
 
 # 授权卡片中的安全提示文案（HTTP 和 WS 注册流程共用）
 _PERMISSION_DESCRIPTION = (
@@ -44,14 +58,6 @@ _SECURITY_WARNING_REBIND = (
     "• 新终端可读取你的对话内容\n"
     "• 请确认该请求来源可信后再授权"
 )
-
-def get_bot_open_id() -> Optional[str]:
-    """从 FeishuAPIService 获取机器人 open_id"""
-    from services.feishu_api import FeishuAPIService
-    service = FeishuAPIService.get_instance()
-    if service:
-        return service.bot_open_id
-    return None
 
 
 def _build_authorization_card(title: str, content: str, approve_value: dict, deny_value: dict) -> dict:
@@ -119,7 +125,6 @@ def _build_authorization_card(title: str, content: str, approve_value: dict, den
 
 
 def _notify_admin_of_registration(
-    service: Any,
     requester_id: str,
     client_ip: str,
     callback_url: str,
@@ -130,7 +135,6 @@ def _notify_admin_of_registration(
     如果未配置 FEISHU_OWNER_ID 或管理员就是请求者自己，则不发送通知。
 
     Args:
-        service: 飞书 API 服务实例
         requester_id: 请求注册的用户 ID
         client_ip: 客户端 IP
         callback_url: Callback 后端 URL
@@ -177,7 +181,7 @@ def _notify_admin_of_registration(
         }
     }
 
-    success, result = service.send_card(json.dumps(card, ensure_ascii=False), receive_id=gateway_owner_id)
+    success, result = get_im_adapter().send_message('card', card, gateway_owner_id)
 
     if success:
         logger.info(f"[register] Admin notification sent to {gateway_owner_id}")
@@ -206,10 +210,8 @@ def _send_authorization_card(
     """
     if binding_params is None:
         binding_params = {}
-    from services.feishu_api import FeishuAPIService
-
-    service = FeishuAPIService.get_instance()
-    if not service or not service.enabled:
+    adapter = get_im_adapter()
+    if not adapter.service_ready():
         logger.warning("[register] FeishuAPIService not enabled, cannot send authorization card")
         return
 
@@ -243,7 +245,7 @@ def _send_authorization_card(
         "request_ip": client_ip,
         "old_callback_url": old_callback_url,
     }
-    approve_value.update(binding_params)
+    approve_value.update(_card_safe_binding_params(binding_params))
 
     card = _build_authorization_card(
         title, content,
@@ -255,7 +257,7 @@ def _send_authorization_card(
         }
     )
 
-    success, result = service.send_card(json.dumps(card, ensure_ascii=False), receive_id=owner_id)
+    success, result = adapter.send_message('card', card, owner_id)
 
     if success:
         logger.info(f"[register] Authorization card sent to {owner_id}")
@@ -264,7 +266,6 @@ def _send_authorization_card(
 
     # 通知网关管理员
     _notify_admin_of_registration(
-        service=service,
         requester_id=owner_id,
         client_ip=client_ip,
         callback_url=callback_url,
@@ -462,21 +463,14 @@ def handle_authorization_decision(
             )
         }
     else:
-        # 用户拒绝：仅删除 owner_id + callback_url 精确匹配的绑定
-        toast_content = '已拒绝注册请求'
-        store = BindingStore.get_instance()
-        if store:
-            existing = store.get(owner_id)
-            if existing and existing.get('callback_url') == callback_url:
-                store.delete(owner_id)
-                toast_content = '已拒绝并解除绑定'
-                logger.info(f"[register] User denied, deleted binding for {callback_url}: owner_id={owner_id}")
-
+        # 拒绝只拒绝本次注册：URL 相同的新授权请求（如 callback 丢
+        # token 后的重注册）也会走到这里，删掉现行绑定会中断服务；
+        # 解除绑定走卡片的解绑按钮
         logger.info(f"[register] User denied registration: owner_id={owner_id}")
         return {
             'toast': {
-                'type': 'success' if '解除' in toast_content else 'info',
-                'content': toast_content
+                'type': 'info',
+                'content': '已拒绝注册请求'
             },
             'card': _build_register_status_card(
                 title='✗ 已拒绝',
@@ -550,10 +544,8 @@ def _send_ws_authorization_card(owner_id: str, request_id: str,
     """
     if binding_params is None:
         binding_params = {}
-    from services.feishu_api import FeishuAPIService
-
-    service = FeishuAPIService.get_instance()
-    if not service or not service.enabled:
+    adapter = get_im_adapter()
+    if not adapter.service_ready():
         logger.warning("[ws_register] FeishuAPIService not enabled, cannot send authorization card")
         return False
 
@@ -564,7 +556,7 @@ def _send_ws_authorization_card(owner_id: str, request_id: str,
         "request_id": request_id,
         "request_ip": client_ip,
     }
-    approve_value.update(binding_params)
+    approve_value.update(_card_safe_binding_params(binding_params))
 
     card = _build_authorization_card(
         title, content,
@@ -577,7 +569,7 @@ def _send_ws_authorization_card(owner_id: str, request_id: str,
         }
     )
 
-    success, result = service.send_card(json.dumps(card, ensure_ascii=False), receive_id=owner_id)
+    success, result = adapter.send_message('card', card, owner_id)
 
     if success:
         logger.info("[ws_register] Authorization card sent to %s: %s", owner_id, title)
@@ -586,7 +578,6 @@ def _send_ws_authorization_card(owner_id: str, request_id: str,
 
     # 通知网关管理员
     _notify_admin_of_registration(
-        service=service,
         requester_id=owner_id,
         client_ip=client_ip,
         callback_url=f'WS 隧道 ({client_ip})',
@@ -680,41 +671,50 @@ def handle_ws_authorization_approved(owner_id: str, client_ip: str,
             'toast': {'type': 'error', 'content': '请求参数异常'},
         }
 
-    from services.auth_token import generate_auth_token
-    from services.ws_registry import WebSocketRegistry
-    from config import FEISHU_APP_SECRET
+    from services.ws_authorization import complete_ws_authorization
 
-    if not FEISHU_APP_SECRET:
-        logger.error("[ws_register] FEISHU_APP_SECRET not configured")
-        return {
-            'toast': {
-                'type': 'error',
-                'content': '服务配置错误'
+    # 完成链（secret 检查 → token 生成 → prepare 原子认领 → 发 auth_ok）
+    # 在 services 的通用链，本函数只按结果码构造飞书响应；卡片带回的
+    # 参数与注册时暂存的 pending 参数在 prepare 内合并，client_ip 是
+    # registered_ip 的落盘来源
+    card_binding_params = dict(binding_params or {})
+    card_binding_params['client_ip'] = client_ip
+    result = complete_ws_authorization(owner_id, request_id,
+                                       card_binding_params)
+
+    if result != 'ok':
+        if result == 'secret_missing':
+            logger.error("[ws_register] FEISHU_APP_SECRET not configured")
+            return {
+                'toast': {
+                    'type': 'error',
+                    'content': '服务配置错误'
+                }
             }
-        }
-
-    # 生成 auth_token
-    auth_token = generate_auth_token(FEISHU_APP_SECRET, owner_id)
-    logger.info("[ws_register] Authorization approved, generated auth_token for %s", owner_id)
-
-    # 通过 WS 下发 auth_token
-    # BindingStore 更新延迟到消息循环收到 auth_ok_ack 后执行，
-    # 确保客户端已确认收到新 token 后再持久化（与续期路径一致）
-    registry = WebSocketRegistry.get_instance()
-    if not registry:
-        logger.error("[ws_register] WebSocketRegistry not initialized")
-        return {
-            'toast': {'type': 'error', 'content': '服务内部错误'},
-            'card': _build_register_status_card(
-                title='⚠️ 授权失败',
-                content='服务内部错误，请稍后重试。',
-                template='red'
-            )
-        }
-
-    pending_conn = registry.get_pending(owner_id, request_id)
-    if not pending_conn:
-        logger.warning("[ws_register] No pending connection for %s, request_id=%s", owner_id, request_id)
+        if result == 'registry_gone':
+            logger.error("[ws_register] WebSocketRegistry not initialized")
+            return {
+                'toast': {'type': 'error', 'content': '服务内部错误'},
+                'card': _build_register_status_card(
+                    title='⚠️ 授权失败',
+                    content='服务内部错误，请稍后重试。',
+                    template='red'
+                )
+            }
+        if result == 'send_failed':
+            return {
+                'toast': {'type': 'error', 'content': '发送授权信息失败'},
+                'card': _build_register_status_card(
+                    title='⚠️ 授权失败',
+                    content=(
+                        f"**来源 IP**: `{client_ip}`\n\n"
+                        f"向客户端发送授权信息失败。\n\n"
+                        f"请重新启动后端服务后重试。"
+                    ),
+                    template='yellow'
+                )
+            }
+        # connection_gone：连接断开或已被其他操作处理
         return {
             'toast': {'type': 'error', 'content': '连接已断开或不存在'},
             'card': _build_register_status_card(
@@ -723,47 +723,6 @@ def handle_ws_authorization_approved(owner_id: str, client_ip: str,
                     f"**来源 IP**: `{client_ip}`\n\n"
                     f"该终端的连接已断开或不存在。\n\n"
                     f"可能已被其他操作处理，请刷新后重试。"
-                ),
-                template='yellow'
-            )
-        }
-
-    try:
-        # 原子地设置 auth_token、绑定参数，并关闭其他 pending 连接
-        # 防止客户端极快回复 auth_ok_ack 时消息循环找不到 token
-        # 同时验证 pending 连接仍然存在（防止 get_pending 与此处之间的竞态)
-        # 注意：session_mode 等参数已在注册时存入 pending_binding_params
-        # 此处传入的参数会与已有参数合并（不覆盖已有值）
-        card_binding_params = dict(binding_params or {})
-        card_binding_params['client_ip'] = client_ip
-        if not registry.prepare_authorization(owner_id, request_id, auth_token, card_binding_params):
-            logger.warning("[ws_register] prepare_authorization failed: connection gone for %s, request_id=%s", owner_id, request_id)
-            return {
-                'toast': {'type': 'error', 'content': '连接已断开或不存在'},
-                'card': _build_register_status_card(
-                    title='⚠️ 授权失败',
-                    content=(
-                        f"**来源 IP**: `{client_ip}`\n\n"
-                        f"该终端的连接已断开或不存在。\n\n"
-                        f"可能已被其他操作处理，请刷新后重试。"
-                    ),
-                    template='yellow'
-                )
-            }
-
-        from handlers.ws_handler import ws_send_auth_ok
-        ws_send_auth_ok(pending_conn, auth_token)
-        logger.info("[ws_register] Sent auth_ok to %s via WS, request_id=%s, waiting for auth_ok_ack", owner_id, request_id)
-    except Exception as e:
-        logger.error("[ws_register] Failed to send auth_ok: %s", e)
-        return {
-            'toast': {'type': 'error', 'content': '发送授权信息失败'},
-            'card': _build_register_status_card(
-                title='⚠️ 授权失败',
-                content=(
-                    f"**来源 IP**: `{client_ip}`\n\n"
-                    f"向客户端发送授权信息失败。\n\n"
-                    f"请重新启动后端服务后重试。"
                 ),
                 template='yellow'
             )

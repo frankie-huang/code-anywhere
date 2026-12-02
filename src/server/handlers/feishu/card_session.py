@@ -10,10 +10,11 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from .utils import (
-    _build_agent_commands_from_binding,
-    _merge_agent_commands,
+from services.command_core import (
+    build_agent_commands_from_binding,
+    merge_agent_commands,
 )
+
 from .forward import _fetch_recent_dirs_from_callback
 
 logger = logging.getLogger(__name__)
@@ -326,7 +327,7 @@ def _build_new_session_card(
         })
 
     # Agent 命令选择（有命令列表就显示，与原 claude_commands 行为一致）
-    merged_cmds = _merge_agent_commands(agent_commands or {}, default_agent)
+    merged_cmds = merge_agent_commands(agent_commands or {}, default_agent)
 
     if merged_cmds:
         prompt_step = '3️⃣'
@@ -540,7 +541,7 @@ def _build_browse_result_card(browse_data: dict, form_values: dict, custom_dir_v
         custom_dir=custom_dir_value,
         browse_data=browse_data,
         prompt=form_values.get('prompt', ''),
-        agent_commands=_build_agent_commands_from_binding(binding),
+        agent_commands=build_agent_commands_from_binding(binding),
         agent_command=form_values.get('agent_command', '') or form_values.get('claude_command', ''),
         default_agent=binding.get('default_agent', 'claude') if binding else ''
     )

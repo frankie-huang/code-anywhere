@@ -13,7 +13,8 @@
 # =============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# 本脚本在 tests/integration/ 下，上溯两层才是仓库根
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 HOOK_SCRIPT="${PROJECT_ROOT}/src/hook-router.sh"
 
 # 引入核心库以使用 get_config 函数

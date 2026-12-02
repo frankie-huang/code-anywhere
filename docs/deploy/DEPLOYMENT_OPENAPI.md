@@ -216,8 +216,8 @@ Callback 通过 WebSocket 长连接主动接入网关，无需公网 IP，适合
 | Auth Token Store | `src/server/stores/auth_token_store.py` | 网关注册令牌存储 |
 | Binding Store | `src/server/stores/binding_store.py` | 网关注册绑定存储（owner_id → callback_url） |
 | Directory Store | `src/server/stores/directory_store.py` | 目录使用历史 |
-| 飞书 API 服务 | `src/server/services/feishu_api.py` | 飞书 OpenAPI 封装 |
-| 飞书长连接 | `src/server/services/feishu_longpoll.py` | 飞书 WebSocket 长连接事件接收 |
+| 飞书 API 服务 | `src/server/platforms/feishu_api.py` | 飞书 OpenAPI 封装 |
+| 飞书长连接 | `src/server/platforms/feishu_longpoll.py` | 飞书 WebSocket 长连接事件接收 |
 | 自动注册 | `src/server/services/auto_register.py` | Callback 向网关注册 |
 | 认证令牌 | `src/server/services/auth_token.py` | 双向认证令牌管理 |
 

@@ -1,0 +1,11 @@
+🔧 {{tool_name}} 权限审批 `[{{session_id}}]`
+
+项目: `{{project_name}}`  时间: `{{timestamp}}`
+
+---
+
+{{body}}
+
+---
+
+恢复会话: `{{resume_command}}`

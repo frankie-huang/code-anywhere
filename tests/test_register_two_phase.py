@@ -11,7 +11,9 @@
 背景：notify 走「网关 → callback」方向，与所有 /cb/* 转发同向——该方向
 持续不通时 HTTP 模式整体不可用；notify 明确失败即 callback 必然没存上
 新 token，跳过落盘即两侧保持一致。残留错位在 callback 下次重启重注册时
-自愈，故不引入幂等重放或串行锁等额外机制。
+自愈（授权平台；免授权平台的重试会被换绑门拒绝，恢复需删 binding
+重注——该限制由注册一致性前置 change 根治），故不引入幂等重放或
+串行锁等额外机制。
 """
 
 import os
@@ -50,7 +52,7 @@ class TestRenewalBranch(unittest.TestCase):
                         mock.MagicMock(return_value='TOK_NEW')), \
              mock.patch('services.callback_client.notify_register_callback',
                         mock.MagicMock(return_value=True)) as notify, \
-             mock.patch('platforms.get_im_adapter') as fa:
+             mock.patch('handlers.register.get_im_adapter') as fa:
             fa.return_value.get_auth_secret.return_value = 'secret'
             reg._process_registration(URL, OWNER, '1.2.3.4', {})
         notify.assert_called_once_with(URL, OWNER, 'TOK_NEW')
@@ -63,7 +65,7 @@ class TestRenewalBranch(unittest.TestCase):
                         mock.MagicMock(return_value=store)), \
              mock.patch('services.callback_client.notify_register_callback',
                         mock.MagicMock(return_value=False)), \
-             mock.patch('platforms.get_im_adapter') as fa:
+             mock.patch('handlers.register.get_im_adapter') as fa:
             fa.return_value.get_auth_secret.return_value = 'secret'
             reg._process_registration(URL, OWNER, '1.2.3.4', {})
         store.upsert.assert_not_called()
@@ -76,7 +78,7 @@ class TestRenewalBranch(unittest.TestCase):
                         mock.MagicMock(return_value=store)), \
              mock.patch('services.callback_client.notify_register_callback',
                         mock.MagicMock(return_value=True)), \
-             mock.patch('platforms.get_im_adapter') as fa:
+             mock.patch('handlers.register.get_im_adapter') as fa:
             fa.return_value.get_auth_secret.return_value = 'secret'
             reg._process_registration(URL, OWNER, '1.2.3.4', {})  # 不应抛
         store.upsert.assert_called_once()
@@ -121,6 +123,19 @@ class TestAuthorizationDecision(unittest.TestCase):
         notify.assert_not_called()
         self.assertEqual(resp['toast']['type'], 'error')
         self.assertEqual(self._card(resp)['template'], 'red')
+
+    def test_denial_keeps_existing_binding(self):
+        """拒绝注册请求不动既有绑定——URL 相同的新授权请求（如
+        callback 侧 token 丢失后的重注册）被拒时，删掉现行有效绑定
+        会中断服务；解绑走授权状态卡片的解绑按钮"""
+        store = _fake_binding_store({'callback_url': URL,
+                                     'auth_token': 'OLD'})
+        with mock.patch('stores.binding_store.BindingStore.get_instance',
+                        mock.MagicMock(return_value=store)):
+            resp = az.handle_authorization_decision(
+                URL, OWNER, '1.2.3.4', False, {})
+        store.delete.assert_not_called()
+        self.assertIn('已拒绝', resp['toast']['content'])
 
     def test_upsert_failure_returns_red_card(self):
         """Callback 已确认但本地写盘失败：红卡引导重新注册"""

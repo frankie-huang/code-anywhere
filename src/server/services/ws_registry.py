@@ -27,9 +27,6 @@ WS_PENDING_MAX_WAIT_TIME = 600      # 最大授权等待时间（10 分钟）
 # WS 隧道请求-响应超时（秒）
 WS_REQUEST_TIMEOUT = 10
 
-# 授权卡片发送冷却时间（秒），防止 owner_id 被轰炸
-WS_CARD_COOLDOWN = 60
-
 # 每个 owner_id 允许的最大 pending 连接数
 WS_MAX_PENDING_PER_OWNER = 5
 
@@ -68,9 +65,6 @@ class WebSocketRegistry:
         self._responses: Dict[str, Dict[str, Any]] = {}
         self._request_lock = threading.Lock()
 
-        # 授权卡片冷却：owner_id -> 上次发卡时间戳
-        self._card_cooldown: Dict[str, float] = {}
-
     @classmethod
     def get_instance(cls) -> Optional['WebSocketRegistry']:
         return cls._instance
@@ -83,29 +77,6 @@ class WebSocketRegistry:
                 cls._instance = cls()
                 logger.info("[ws_registry] Initialized")
             return cls._instance
-
-    # =========================================================================
-    # 卡片冷却（防止 owner_id 被授权卡片轰炸）
-    # =========================================================================
-
-    def check_card_cooldown(self, owner_id: str) -> bool:
-        """检查是否允许发送授权卡片（仅检查，不更新冷却时间）
-
-        同一 owner_id 在 WS_CARD_COOLDOWN 秒内最多触发一次卡片发送。
-        卡片成功发送后需调用 set_card_cooldown() 设置冷却时间。
-
-        Returns:
-            True 表示允许发送，False 表示冷却中
-        """
-        now = time.time()
-        with self._pending_lock:
-            last = self._card_cooldown.get(owner_id, 0)
-            return now - last >= WS_CARD_COOLDOWN
-
-    def set_card_cooldown(self, owner_id: str) -> None:
-        """设置授权卡片冷却时间（卡片成功发送后调用）"""
-        with self._pending_lock:
-            self._card_cooldown[owner_id] = time.time()
 
     # =========================================================================
     # Pending 连接管理（支持同一 owner_id 多个 pending 共存）
@@ -474,10 +445,9 @@ class WebSocketRegistry:
         """移除指定 owner_id 的其他所有 pending 连接（保留 exclude_request_id）
 
         注意：此方法的功能已被 prepare_authorization 内联实现（单次加锁完成
-        设置 auth_token/binding_params 并移除其他 pending），保留此方法以备
-        将来需要独立移除其他 pending 连接的场景。
-
-        用于用户授权一个终端后，关闭其他所有待授权的终端。
+        设置 auth_token/binding_params 并移除其他 pending）。免授权平台
+        的"新者断旧者"在挑战成功时经 prepare_authorization 执行（验证前
+        断旧者会让无凭据请求单次停掉合法等待连接）。
 
         Args:
             owner_id: 飞书用户 ID
@@ -765,14 +735,5 @@ class WebSocketRegistry:
 
         if expired_conns:
             logger.info("[ws_registry] Cleaned up %d expired pending connections", len(expired_conns))
-
-        # 顺带清理过期的卡片冷却记录
-        with self._pending_lock:
-            expired_cooldowns = [
-                oid for oid, ts in self._card_cooldown.items()
-                if now - ts > WS_CARD_COOLDOWN
-            ]
-            for oid in expired_cooldowns:
-                self._card_cooldown.pop(oid, None)
 
         return len(expired_conns)

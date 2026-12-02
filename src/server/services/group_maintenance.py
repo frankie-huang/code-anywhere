@@ -54,12 +54,12 @@ def batch_dissolve_groups(binding: Dict[str, Any],
     from stores.group_chat_store import GroupChatStore
 
     adapter = get_im_adapter()
-    ready, ready_err = adapter.group_backend_ready()
-    if not ready:
+    if not adapter.service_ready():
         return {
             'dissolved_items': [],
             'skipped_items': [],
-            'failed': [{'chat_id': cid, 'error': ready_err} for cid in chat_ids],
+            'failed': [{'chat_id': cid, 'error': 'service not ready'}
+                       for cid in chat_ids],
         }
 
     group_store = GroupChatStore.get_instance()

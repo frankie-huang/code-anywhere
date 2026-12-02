@@ -15,16 +15,18 @@ import hmac
 import json
 import logging
 import uuid
-from typing import Dict, List, Tuple
+from typing import Tuple
 
 from platforms import get_im_adapter
 from platforms.models import IMEvent, IMEventKind
 from utils.concurrency import run_in_background
 from services.session_facade import SessionFacade
+from services.command_core import (
+    SESSION_NOT_FOUND_HINT, get_agent_slash_commands, parse_command_name)
 
 # 本模块实际使用的内部 import
 from .utils import (
-    _COLLABORATOR_ALLOWED_COMMANDS, _SESSION_NOT_FOUND_HINT,
+    _COLLABORATOR_ALLOWED_COMMANDS,
     _sanitize_user_content, _log_message_event,
     _is_multi_person_group, _get_gateway_ws_url,
     find_binding, _find_cowork_owner,
@@ -47,16 +49,16 @@ from .notify import _handle_notify_command
 # 对外公开 API（外部通过 from handlers.feishu import ... 使用）
 # __all__ 同时让 pyflakes 知道这些 re-export 是有意为之
 from .group import (  # noqa: F401
-    handle_add_reaction, handle_create_group,
-    handle_remove_reaction, handle_send_message,
-    create_group_chat_and_record, handle_card_action_register,
+    handle_add_typing, handle_create_group,
+    handle_remove_typing, handle_send_message,
+    handle_card_action_register,
 )
 
 __all__ = [
     'handle_feishu_request',
-    'handle_add_reaction', 'handle_create_group',
-    'handle_remove_reaction', 'handle_send_message',
-    'create_group_chat_and_record', 'handle_card_action_register',
+    'handle_add_typing', 'handle_create_group',
+    'handle_remove_typing', 'handle_send_message',
+    'handle_card_action_register',
 ]
 
 logger = logging.getLogger(__name__)
@@ -206,12 +208,13 @@ def _handle_message_event(event: IMEvent):
         should_respond = is_p2p or is_at_bot
         if should_respond:
             gateway_ws_url = _get_gateway_ws_url()
-            hint = "您（用户 ID：`%s`）尚未注册，无法使用此功能。" % user_id
+            hint = f"您（用户 ID：`{user_id}`）尚未注册，无法使用此功能。"
             if gateway_ws_url:
                 hint += "\n\n请在部署了 CLI（如 Claude Code、Codex 等）的系统终端上执行以下命令完成注册：\n" \
-                        "```\ncurl -fsSL https://raw.githubusercontent.com/frankie-huang/code-anywhere/refs/heads/main/setup.sh | bash -s -- --gateway-url=%s --owner-id=%s\n```" \
+                        "```\ncurl -fsSL https://raw.githubusercontent.com/frankie-huang/code-anywhere/refs/heads/main/setup.sh" \
+                        f" | bash -s -- --gateway-url={gateway_ws_url} --owner-id={user_id}\n```" \
                         "\n如果网关地址（`--gateway-url`）非公网可达，请联系管理员获取对外可用的网关地址。" \
-                        "\n\n注意：执行命令前，请先申请当前应用的使用权限，否则将无法接收到注册绑定卡片。如未申请，请先申请权限后再执行命令。" % (gateway_ws_url, user_id)
+                        "\n\n注意：执行命令前，请先申请当前应用的使用权限，否则将无法接收到注册绑定卡片。如未申请，请先申请权限后再执行命令。"
             run_in_background(_send_notice_message, (chat_id, hint, message_id))
         return
 
@@ -224,8 +227,8 @@ def _handle_message_event(event: IMEvent):
 
     # 检查是否是命令（优先处理，因为命令也可能是回复消息）
     # Agent 斜杠命令（如 /compact）不由网关处理，作为普通消息转发给 Agent 执行
-    is_command, command, args = _parse_command(text)
-    is_slash_cmd = is_command and command in _get_slash_commands()
+    is_command, command, args = parse_command_name(text)
+    is_slash_cmd = is_command and command in get_agent_slash_commands(_COMMANDS)[0]
     if is_command and not is_slash_cmd:
         _handle_command(event, command, args, binding)
         return
@@ -244,7 +247,7 @@ def _handle_message_event(event: IMEvent):
     if SessionFacade.RouteSource.is_parent_not_found(route_source):
         run_in_background(_send_notice_message,
                           (chat_id,
-                           _SESSION_NOT_FOUND_HINT + "请稍后重试或重新发起 /new 指令。",
+                           SESSION_NOT_FOUND_HINT + "请稍后重试或重新发起 /new 指令。",
                            message_id))
         return
 
@@ -261,11 +264,11 @@ def _handle_message_event(event: IMEvent):
             with_chat = bool(binding.get('group_prefix_chat_id'))
             with_member = bool(binding.get('group_allow_cowork'))
             if with_chat and with_member:
-                prompt = "[来自群 %s 成员 %s] %s" % (chat_id, user_id, prompt)
+                prompt = f"[来自群 {chat_id} 成员 {user_id}] {prompt}"
             elif with_chat:
-                prompt = "[来自群 %s] %s" % (chat_id, prompt)
+                prompt = f"[来自群 {chat_id}] {prompt}"
             elif with_member:
-                prompt = "[来自群成员 %s] %s" % (user_id, prompt)
+                prompt = f"[来自群成员 {user_id}] {prompt}"
         if collaborator_user_id:
             logger.info("[feishu] Collaborator route to session (%s): session_id=%s, collaborator=%s, prompt=%s",
                         route_source, route_info['session_id'], collaborator_user_id, _sanitize_user_content(prompt))
@@ -315,36 +318,6 @@ def _handle_message_event(event: IMEvent):
            "在 `.env` 中配置 `DEFAULT_CHAT_DIR` 并重启服务，即可直接发消息对话"
     run_in_background(_send_help_card, (binding, chat_id, message_id,
                                         _COMMANDS, _slash_commands_as_help_dict(), hint))
-
-
-def _parse_command(text: str) -> Tuple[bool, str, str]:
-    """解析命令
-
-    支持格式：
-    - /command arg1 arg2
-    - /command --key=value arg
-
-    Args:
-        text: 消息文本
-
-    Returns:
-        (is_command, command, args):
-            - is_command: 是否是命令
-            - command: 命令名（不含 /）
-            - args: 参数部分（不含命令名）
-    """
-    stripped = text.strip()
-    if not stripped.startswith('/'):
-        return False, '', ''
-
-    # 找到第一个空格或结尾，提取命令名
-    parts = stripped[1:].split(None, 1)  # 移除 /，然后按空白分割
-    if not parts:
-        return False, '', ''
-
-    command = parts[0]
-    args = parts[1] if len(parts) > 1 else ''
-    return True, command, args
 
 
 def _handle_command(event: IMEvent, command: str, args: str, binding: dict):
@@ -502,8 +475,11 @@ _COMMANDS = {
         ("/notify at <user_id>", "通知 @ 指定用户"),
         ("/notify at HH:MM-HH:MM", "设置通知 @ 时段（仅在时段内 @）"),
         ("/notify at always", "清除通知时段限制"),
-        ("/notify delay <秒>", "设置权限通知延迟秒数"),
-        ("/notify delay default", "恢复默认权限通知延迟"),
+        ("/notify <prompt|permission|stop> on|off", "开关对应的事件通知"),
+        ("/notify permission delay <秒>", "设置权限通知延迟秒数"),
+        ("/notify permission delay default", "恢复默认权限通知延迟"),
+        ("/notify template <名称>", "切换通知模板档位（simple/full 或自定义名）"),
+        ("/notify template default", "恢复默认模板"),
     ]),
     'users': (_handle_users_command, True, "查看已注册用户和在线状态", [
         ("/users", "列出用户及在线状态"),
@@ -514,37 +490,25 @@ _COMMANDS = {
 }
 
 # =============================================================================
-# Agent 斜杠命令（从各 adapter 动态收集，替代硬编码的透传命令列表）
+# Agent 斜杠命令 help 组装（收集/冲突过滤/路由判定均经 services/command_core）
 # =============================================================================
 
-_slash_commands_cache = None
 _slash_help_cache = None
 
 
-def _get_slash_commands():
-    """获取所有 Agent 斜杠命令（带缓存）
+def _slash_commands_as_help_dict():
+    """获取斜杠命令的 help 卡片字典（含 Agent 归属标注）
 
-    首次调用时从各 adapter 的 get_slash_commands() 收集并构建两份缓存：
-    - 路由用：命令名 -> SlashCommandInfo 映射
-    - Help 用：命令名 -> _build_cmd_rows 格式（含 Agent 归属标注）
+    路由判定直接用 command_core.get_agent_slash_commands（核心自带
+    缓存）；本函数只做 help 卡片格式组装（飞书展示需求），模块级缓存
+    一次构建。
+
+    Returns:
+        与 _COMMANDS 相同格式的字典：{name: (None, False, brief, examples)}
     """
-    global _slash_commands_cache, _slash_help_cache
-    if _slash_commands_cache is None:
-        from config import VALID_AGENTS
-        from agents import SlashCommandInfo, get_agent_adapter
-
-        commands: Dict[str, SlashCommandInfo] = {}
-        cmd_agents: Dict[str, List[str]] = {}
-        for agent_type in VALID_AGENTS:
-            adapter = get_agent_adapter(agent_type)
-            for name, info in adapter.get_slash_commands().items():
-                # 与网关内置命令冲突时跳过，避免绕过网关逻辑
-                if name in _COMMANDS:
-                    logger.warning("Slash command '%s' conflicts with gateway command, skipped", name)
-                    continue
-                # 多个 adapter 声明同名命令时，brief 和 examples 取首个 adapter 的
-                commands.setdefault(name, info)
-                cmd_agents.setdefault(name, []).append(adapter.display_name)
+    global _slash_help_cache
+    if _slash_help_cache is None:
+        commands, cmd_agents = get_agent_slash_commands(_COMMANDS)
 
         help_dict = {}
         for name, info in commands.items():
@@ -552,16 +516,5 @@ def _get_slash_commands():
             brief = f"{info.brief}（{agents_label}）"
             help_dict[name] = (None, False, brief, info.examples)
 
-        _slash_commands_cache = commands
         _slash_help_cache = help_dict
-    return _slash_commands_cache
-
-
-def _slash_commands_as_help_dict():
-    """获取斜杠命令的 help 卡片字典（含 Agent 归属标注）
-
-    Returns:
-        与 _COMMANDS 相同格式的字典：{name: (None, False, brief, examples)}
-    """
-    _get_slash_commands()  # 确保缓存已构建
     return _slash_help_cache

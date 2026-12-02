@@ -185,16 +185,17 @@ parse_socket_response() {
     RESPONSE_UPDATED_PERMISSIONS=""
 
     # 一次调用获取所有标量字段，减少进程开销
+    # decision.message 应为单行，放在末尾可避免意外换行导致控制字段错位，但首行之后的内容会丢失。
     local -a values=()
     while IFS= read -r _line; do
         values+=("$_line")
-    done <<< "$(json_get_multi "$response_json" success decision.behavior decision.message decision.interrupt fallback_to_terminal)"
+    done <<< "$(json_get_multi "$response_json" success decision.behavior decision.interrupt fallback_to_terminal decision.message)"
 
     local success="${values[0]:-}"
     local behavior="${values[1]:-}"
-    local message="${values[2]:-}"
-    local interrupt="${values[3]:-}"
-    local fallback="${values[4]:-}"
+    local interrupt="${values[2]:-}"
+    local fallback="${values[3]:-}"
+    local message="${values[4]:-}"
 
     # updated_input 仅在 AskUserQuestion 响应中存在，字符串预判跳过普通响应避免 fork
     local updated_input
@@ -207,11 +208,10 @@ parse_socket_response() {
         updated_permissions=$(json_get_array "$response_json" "decision.updated_permissions")
     fi
 
-    if [ "$success" = "true" ] || [ "$success" = "True" ]; then
+    # 只有读到明确的决策才交给 Hook 执行，缺失或无法解析时回退终端。
+    if { [ "$success" = "true" ] || [ "$success" = "True" ]; } &&
+       { [ "$behavior" = "allow" ] || [ "$behavior" = "deny" ]; }; then
         RESPONSE_SUCCESS="true"
-    fi
-
-    if [ -n "$behavior" ]; then
         RESPONSE_BEHAVIOR="$behavior"
     fi
 

@@ -1,0 +1,12 @@
+✅ {{agent_display_name}} 处理完成 `[{{session_id}}]`
+
+项目: `{{project_name}}`  时间: `{{timestamp}}`
+
+---
+{{thinking_section}}# 🤖 答复
+
+{{response}}
+
+---
+
+恢复会话: `{{resume_command}}`

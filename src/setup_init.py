@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """setup.sh init 交互式初始化脚本
 
-全流程覆盖：.env 配置 → 依赖检测 → Hook 配置 → 服务启动。
 由 setup.sh init 子命令调用，不直接执行。
 
 用法:
@@ -9,8 +8,31 @@
 
 参数:
     source_dir: 项目根目录
+
+向导流程（run 两阶段；▸ = 委托 platform_cfg configurator 的平台差异段）:
+
+    阶段一 配置 .env
+      1    《IM 平台》     选择 IM 平台 → 构建 platform_cfg
+      2 ▸  《平台连接》    feishu 部署模式+应用凭证；
+                            wechat 部署模式同构，另含《微信登录》扫码
+      3 ▸  《用户身份》    feishu OWNER_ID；wechat 不覆盖 → 跳过
+                            （身份由步骤 2 扫码获得）
+      4    《回调服务》    PORT/URL/SOCKET + 权限请求超时；
+                            URL 公网提示 ▸ public_callback_url_hint
+      5    《会话设置》    默认目录（平台无关）+ 会话模式 ▸
+                            （feishu：模式分支 CHAT_ID/话题跟随/群聊四件套；
+                            wechat 不覆盖 → 本环节只剩默认目录）
+      6    《Agent 命令》  ENABLED_AGENTS / *_COMMAND / DEFAULT_AGENT
+    阶段二 部署
+      7 依赖检测   8 ▸ SDK 引导   9 PYTHON_PATH   10 Hook 配置
+      11 启动服务  12 完成提示
+
+分层规则: 主流程零平台字面量（IM 平台选择除外）；环节级差异经
+run → _configure_platform_* 委托，环节内段级差异直调 platform_cfg
+钩子；configurator 钩子空实现 = 该平台无此段，主流程调用处无需 if。
 """
 
+import errno
 import json
 import os
 import re
@@ -21,6 +43,12 @@ import socket
 import subprocess
 import sys
 from typing import List, Optional
+
+# 向导与服务端共用纯工具（stores/utils），统一在头部注入路径
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'server'))
+
+from utils.atomic_json import atomic_load_json, atomic_write_text  # noqa: E402
 
 
 # =============================================================================
@@ -888,9 +916,11 @@ class EnvManager:
             self.content = f.read()
 
     def save(self):
-        """保存 .env 文件"""
-        with open(self.env_file, 'w', encoding='utf-8') as f:
-            f.write(self.content)
+        """保存 .env 文件（原子写：临时文件 + replace，写坏不伤原文件）"""
+        if not atomic_write_text(
+                self.env_file, self.content,
+                os.path.dirname(self.env_file) or '.', tag='env-manager'):
+            raise OSError(f"failed to save {self.env_file}")
 
     def get(self, key):
         """读取配置值"""
@@ -907,6 +937,10 @@ class EnvManager:
         if count == 0:
             new_content = self.content.rstrip('\n') + '\n\n' + replacement + '\n'
         self.content = new_content
+
+    def get_gateway_url(self) -> str:
+        """读网关地址：新键 GATEWAY_URL 优先，兼容老 .env 里的 FEISHU_GATEWAY_URL"""
+        return self.get('GATEWAY_URL') or self.get('FEISHU_GATEWAY_URL')
 
 
 # =============================================================================
@@ -1497,119 +1531,80 @@ class ServiceManager:
 
 
 # =============================================================================
-# SetupInit — 主编排器
+# PlatformConfigurator — IM 平台配置策略（参照 JsonHookConfigurator 范式）
 # =============================================================================
 
-class SetupInit:
-    """交互式初始化全流程编排"""
+class PlatformConfigurator:
+    """IM 平台特有配置的策略基类
 
-    def __init__(self, source_dir):
-        self.source_dir = source_dir
-        self.env = EnvManager(
-            os.path.join(source_dir, '.env'),
-            os.path.join(source_dir, '.env.example'))
-        self.deps = DependencyChecker()
-        self.hook_path = os.path.join(source_dir, 'src', 'hook-router.sh')
-        self.enabled_agents = ['claude']
-        self.service = ServiceManager(source_dir)
-        # 运行状态
-        self.deploy_idx = 0
-        self.has_lark_oapi = self.deps.check_lark_oapi()
+    平台差异收敛为本类声明的钩子——新平台必须显式回答（或接受默认），
+    而不是在 SetupInit.run() 里散落 if platform ==。写操作约定：
+    configure_* 交互段只改 env 内存态（取消初始化可全身而退），
+    持久副作用（文件落盘/清理）放 finalize——它在最终"确认写入"后执行。
+    """
 
-    def run(self):
-        """执行完整初始化流程"""
-        # 准备 .env
-        self.env.prepare()
-        self.env.load()
+    def __init__(self, env, deps, source_dir):
+        self.env = env                 # .env 读写（EnvManager）
+        self.deps = deps               # 依赖检测/安装（DependencyChecker）
+        self.source_dir = source_dir   # 项目根（runtime 等派生路径的锚点）
 
-        # 获取服务运行状态
-        state = self.service.get_state()
-        self.running_port = str(state.get('port', ''))
-        self.running_socket = state.get('socket_path', '')
-        self.service_running = bool(state.get('pid'))
+    @property
+    def runtime_dir(self):
+        """运行时状态目录——与 shell 侧（core.sh）一致固定项目根 runtime/"""
+        return os.path.join(self.source_dir, 'runtime')
 
-        # 标题横幅（特殊格式，不走 print_section）
-        TerminalUI.print_banner("code-anywhere - 初始化配置")
+    def configure_connection(self):
+        """部署模式与平台连接（凭证 / 扫码 / 残留清理）"""
 
-        # 1-6: 配置 .env
-        self._configure_feishu_connection()
-        self._configure_owner_id()
-        self._configure_callback_service()
-        self._configure_session_mode()
-        self._configure_agent_commands()
-        self._configure_permission()
+    def configure_identity(self):
+        """owner 身份配置"""
 
-        # 确认写入
-        TerminalUI.print_section("保存配置")
-        TerminalUI.select_action_or_exit("是否将以上配置写入文件？", options=[
-            ("确认写入", self.env.env_file),
-            ("取消", "放弃所有配置并退出"),
-        ])
-        self.env.save()
-        TerminalUI.print_success(f"配置已写入 {self.env.env_file}")
+    def configure_session_mode(self):
+        """会话模式（无此概念的平台不覆盖）"""
 
-        TerminalUI.print_banner("环境部署")
+    def confirm_clear_gateway_config(self, reason):
+        """确认后清除分离部署残留的 GATEWAY_URL（新旧两键）
 
-        # 7: 依赖检测
-        if not self.deps.check_all(self.enabled_agents):
-            TerminalUI.print_error("依赖检测失败，请先安装缺失的依赖")
-            sys.exit(1)
+        两平台共用：切到单机形态时残留的网关地址会让运行时连旧远程
+        网关而非本机。老 .env 里可能只有旧键（env.set 找不到键会
+        追加，故逐键先判断）
+        """
+        if not self.env.get_gateway_url():
+            return
+        TerminalUI.select_action_or_exit(
+            f"检测到已有分离部署配置，{reason}，需要清除 GATEWAY_URL",
+            options=[("确认清除", ""), ("取消", "退出初始化")])
+        for key in ('GATEWAY_URL', 'FEISHU_GATEWAY_URL'):
+            if self.env.get(key):
+                self.env.set(key, '')
+        TerminalUI.print_info("GATEWAY_URL 将被清除")
 
-        # 8: lark-oapi 安装引导
-        self._install_lark_oapi_if_needed()
+    def public_callback_url_hint(self):
+        """公网回调提示文案：None 表示无需公网（CALLBACK_SERVER_URL
+        的输入提示与是否强调公网由平台给出）"""
+        return None
 
-        # 9: 持久化 Python 路径
-        self.env.load()  # 重新加载（可能被其他步骤修改）
-        self.env.set('PYTHON_PATH', sys.executable)
-        self.env.save()
+    def install_sdk(self):
+        """SDK 安装引导（如飞书 lark-oapi；无 SDK 依赖的平台不覆盖）"""
 
-        # 10: Hook 配置（hook timeout 根据用户配置的 PERMISSION_REQUEST_TIMEOUT 动态计算）
-        try:
-            server_timeout = int(self.env.get('PERMISSION_REQUEST_TIMEOUT') or '600')
-        except ValueError:
-            server_timeout = 600
-        for configurator in self._get_hook_configurators():
-            configurator.configure(server_timeout=server_timeout)
+    def finalize(self):
+        """确认写入后的持久副作用（token 落盘等）；取消初始化时不执行。
+        失败应直接终止（sys.exit）——向导停止即是最强的「不启动」"""
+        return
 
-        # 11: 启动服务
-        self.service.restart()
 
-        # 12: 完成提示
-        TerminalUI.print_section("初始化完成")
-        TerminalUI.print_success(f"{TerminalUI.BOLD}配置已完成{TerminalUI.NC}")
-        TerminalUI.print_text()
-        TerminalUI.print_text(f"配置文件: {self.env.env_file}")
-        TerminalUI.print_text("服务管理: ./setup.sh start|stop|restart|status")
-        TerminalUI.print_text()
-        TerminalUI.print_dim("可通过 ./setup.sh init 重新配置，或直接编辑 .env 后 ./setup.sh restart")
-        TerminalUI.print_text()
+class FeishuConfigurator(PlatformConfigurator):
+    """飞书：部署模式选择 + 应用凭证/owner/会话模式 + SDK 引导"""
 
-    def _get_hook_configurators(self):
-        """根据 self.enabled_agents 返回对应的 hook 配置器列表"""
-        configurators = []
-        if 'claude' in self.enabled_agents:
-            configurators.append(ClaudeHookConfigurator(
-                self.hook_path,
-                os.path.join(os.path.expanduser('~'), '.claude', 'settings.json')))
-        if 'codex' in self.enabled_agents:
-            configurators.append(CodexHookConfigurator(
-                self.hook_path,
-                os.path.join(os.path.expanduser('~'), '.codex', 'hooks.json')))
-        if not configurators:
-            configurators.append(ClaudeHookConfigurator(
-                self.hook_path,
-                os.path.join(os.path.expanduser('~'), '.claude', 'settings.json')))
-        return configurators
+    def __init__(self, env, deps, source_dir):
+        super().__init__(env, deps, source_dir)
+        # lark-oapi 决定长连接/HTTP 回调模式（凭证项与公网提示都依赖）
+        self.has_lark_oapi = deps.check_lark_oapi()
+        self.deploy_idx = 0   # configure_connection 写入，identity/hint 读取
 
-    # --- .env 配置步骤（从原 main() 迁移，逻辑不变） ---
-
-    def _get_gateway_url(self) -> str:
-        """读网关地址：新键 GATEWAY_URL 优先，兼容老 .env 里的 FEISHU_GATEWAY_URL"""
-        return self.env.get('GATEWAY_URL') or self.env.get('FEISHU_GATEWAY_URL')
-
-    def _configure_feishu_connection(self):
+    def configure_connection(self):
         TerminalUI.print_section("飞书连接")
-        existing_gateway = self._get_gateway_url()
+        existing_gateway = self.env.get_gateway_url()
         default_deploy = 1 if existing_gateway else 0
 
         self.deploy_idx = TerminalUI.select_option("选择部署模式", [
@@ -1620,14 +1615,7 @@ class SetupInit:
         self.env.set('FEISHU_SEND_MODE', 'openapi')
 
         if self.deploy_idx == 0:
-            if self._get_gateway_url():
-                TerminalUI.select_action_or_exit("检测到已有分离部署配置，切换到单机模式需要清除 GATEWAY_URL", options=[
-                    ("确认清除", ""), ("取消", "退出初始化")])
-                # 两个键都清：老 .env 里可能只有旧键（env.set 找不到键会追加，故先判断）
-                for key in ('GATEWAY_URL', 'FEISHU_GATEWAY_URL'):
-                    if self.env.get(key):
-                        self.env.set(key, '')
-                TerminalUI.print_info("GATEWAY_URL 将被清除")
+            self.confirm_clear_gateway_config("切换到单机模式")
 
             app_id = TerminalUI.input_or_keep("FEISHU_APP_ID", existing=self.env.get('FEISHU_APP_ID'), required=True)
             app_secret = TerminalUI.input_or_keep("FEISHU_APP_SECRET", existing=self.env.get('FEISHU_APP_SECRET'),
@@ -1667,7 +1655,7 @@ class SetupInit:
             if self.env.get('FEISHU_GATEWAY_URL'):
                 self.env.set('FEISHU_GATEWAY_URL', '')
 
-    def _configure_owner_id(self):
+    def configure_identity(self):
         TerminalUI.print_section("用户身份")
 
         def _validate_owner_id(v):
@@ -1690,6 +1678,387 @@ class SetupInit:
                                                 required=True, hint=owner_hint, validate=_validate_owner_id)
         self.env.set('FEISHU_OWNER_ID', owner_id)
 
+    def configure_session_mode(self):
+        # section 标题由主流程《会话设置》出
+        modes = ['message', 'thread', 'group']
+        existing_mode = self.env.get('FEISHU_SESSION_MODE')
+        default_mode = modes.index(existing_mode) if existing_mode in modes else 0
+
+        mode_idx = TerminalUI.select_option("选择会话模式", [
+            ("message", "普通模式，所有会话消息在同一个聊天窗口中"),
+            ("thread", "话题模式，每个会话收敛到独立话题"),
+            ("group", "群聊模式，每个会话自动创建独立群聊"),
+        ], default=default_mode)
+
+        selected_mode = modes[mode_idx]
+        self.env.set('FEISHU_SESSION_MODE', selected_mode)
+
+        if selected_mode in ('message', 'thread'):
+            def _validate_chat_id(v):
+                if ' ' in v:
+                    return "群聊 ID 中不能包含空格"
+                if not v.startswith('oc_'):
+                    return "群聊 ID 应以 oc_ 开头"
+                return None
+
+            chat_id = TerminalUI.input_or_keep("FEISHU_CHAT_ID", existing=self.env.get('FEISHU_CHAT_ID'), required=False,
+                                            hint="指定消息发送到某个群聊（oc_ 开头的群聊 ID）\n不配置则默认发送到用户与机器人的私聊会话中",
+                                            validate=_validate_chat_id)
+            self.env.set('FEISHU_CHAT_ID', chat_id)
+
+            if selected_mode == 'thread':
+                # 话题模式下默认目录会话的展示位置：配置了默认目录才有
+                # 意义（消费端见 feishu/utils.py 的 _should_reply_in_thread
+                # ——非 thread 模式不读取此键，留旧值无害）
+                chat_dir = self.env.get('DEFAULT_CHAT_DIR')
+                if chat_dir:
+                    existing_follow = (self.env.get('DEFAULT_CHAT_FOLLOW_THREAD') or 'true').lower() in ('true', '1', 'yes')
+                    follow_idx = TerminalUI.select_option("工作目录为默认目录的会话，回复是否收进话题？", [
+                        ("收进话题", "与其他会话一致，回复收敛到话题详情（默认）"),
+                        ("主界面显示", "该目录会话的回复固定显示在主界面，不折叠进话题"),
+                    ], default=0 if existing_follow else 1,
+                        hint="话题模式下，默认目录的会话可固定在主界面显示")
+                    self.env.set('DEFAULT_CHAT_FOLLOW_THREAD', 'true' if follow_idx == 0 else 'false')
+        else:
+            TerminalUI.print_warning(f"群聊模式需要飞书应用开通应用身份的 {TerminalUI.BOLD}im:chat{TerminalUI.NC} 权限")
+            TerminalUI.print_dim("请确保已在飞书开放平台 -> 应用管理 -> 权限管理 中添加")
+
+            def _validate_days(v):
+                try:
+                    if int(v) < 0:
+                        raise ValueError
+                except ValueError:
+                    return "请输入非负整数"
+                return None
+
+            def _validate_bool(v):
+                if v.strip().lower() not in ('true', 'false'):
+                    return "请输入 true 或 false"
+                return None
+
+            results = TerminalUI.review_settings("群聊配置", [
+                ("FEISHU_GROUP_NAME_PREFIX", self.env.get('FEISHU_GROUP_NAME_PREFIX') or '', None,
+                 "群聊名称前缀，完整格式: {前缀} - #{序号} - {目录名} - {YYYYMMDD}"),
+                ("FEISHU_GROUP_DISSOLVE_DAYS", self.env.get('FEISHU_GROUP_DISSOLVE_DAYS') or '0', _validate_days,
+                 "空闲自动解散天数，0 = 不自动解散"),
+                ("FEISHU_GROUP_PREFIX_CHAT_ID",
+                 'true' if (self.env.get('FEISHU_GROUP_PREFIX_CHAT_ID') or '').lower() in ('true', '1', 'yes')
+                 else 'false', _validate_bool,
+                 "true = prompt 前附加 [来自群 oc_xxx]，让 Agent 识别来源群"),
+            ], hint="自动创建的群聊的命名、生命周期与 prompt 前缀")
+            self.env.set('FEISHU_GROUP_NAME_PREFIX', results['FEISHU_GROUP_NAME_PREFIX'])
+            self.env.set('FEISHU_GROUP_DISSOLVE_DAYS', results['FEISHU_GROUP_DISSOLVE_DAYS'] or '0')
+            self.env.set('FEISHU_GROUP_PREFIX_CHAT_ID',
+                         (results['FEISHU_GROUP_PREFIX_CHAT_ID'] or 'false').strip().lower())
+
+            existing_cowork = (self.env.get('FEISHU_GROUP_ALLOW_COWORK') or '').lower() in ('true', '1', 'yes')
+            cowork_idx = TerminalUI.select_option("是否开启群聊协作模式？", [
+                ("关闭", "仅会话创建者可在群内对话（默认）"),
+                ("开启", "群内所有成员均可参与对话，消耗创建者额度"),
+            ], default=1 if existing_cowork else 0,
+                hint="开启后群内消息会在 prompt 前附加发送者 ID（如 [来自群成员 ou_xxx]），便于 Agent 区分说话人")
+            self.env.set('FEISHU_GROUP_ALLOW_COWORK', 'true' if cowork_idx == 1 else 'false')
+
+    def public_callback_url_hint(self):
+        # 单机 + 无 lark-oapi（HTTP 回调模式，事件订阅需公网地址）；
+        # 分离 + HTTP 模式（网关需回传 callback）
+        if self.deploy_idx == 0:
+            if self.has_lark_oapi:
+                return None
+            return ("HTTP 回调模式需要服务地址可被公网访问\n"
+                    "请填入公网可达地址，后续请使用该地址配置飞书开放平台的事件订阅地址")
+        actual_gateway = self.env.get_gateway_url()
+        if not (actual_gateway and not actual_gateway.startswith('ws')):
+            return None
+        return ("分离部署的 HTTP 连接模式需要服务地址可被网关访问\n"
+                "请填入网关可达的地址")
+
+    def install_sdk(self):
+        """单机模式 + 无 lark-oapi + 无 token 时引导安装"""
+        if self.has_lark_oapi:
+            return
+
+        # 重新加载 .env 检查部署模式
+        self.env.load()
+        gateway = self.env.get_gateway_url()
+        if gateway:
+            return  # 分离部署不需要
+
+        token = self.env.get('FEISHU_VERIFICATION_TOKEN')
+        if token:
+            return  # 有 token，用 HTTP 回调模式
+
+        TerminalUI.print_section("安装 lark-oapi")
+        TerminalUI.print_warning("单机模式未配置 Verification Token，需要安装 lark-oapi（长连接模式）")
+        TerminalUI.print_text()
+
+        if self.deps.check_python_version('3.8'):
+            idx = TerminalUI.select_option("是否现在安装 lark-oapi？", [
+                ("安装", "推荐，支持长连接模式，无需公网 IP"),
+                ("跳过", "启动后可能无法接收飞书事件"),
+            ])
+            if idx == 0:
+                self.deps.install_lark_oapi()
+            else:
+                TerminalUI.print_warning("跳过安装，启动后可能无法接收飞书事件")
+                TerminalUI.print_dim(f"手动安装: {sys.executable} -m pip install lark-oapi")
+        else:
+            TerminalUI.print_warning("当前 Python 版本低于 3.8，无法安装 lark-oapi")
+            TerminalUI.print_dim("请升级 Python 或在 .env 中配置 FEISHU_VERIFICATION_TOKEN")
+
+
+class WeChatConfigurator(PlatformConfigurator):
+    """微信：扫码登录即完成 owner 配置（单机默认，支持分离部署）
+
+    无飞书的凭证/owner_id 输入/会话模式概念；FEISHU_SEND_MODE=openapi
+    仍是 config 派生本机网关地址的前提（config.py:348），键名泛化归
+    tasks 6.2。
+    """
+
+    def __init__(self, env, deps, source_dir):
+        super().__init__(env, deps, source_dir)
+        self._staged_login = None   # 扫码结果暂存，finalize 才落盘
+
+    def configure_connection(self):
+        TerminalUI.print_section("微信连接")
+        default_deploy = 1 if self.env.get_gateway_url() else 0
+        self.deploy_idx = TerminalUI.select_option("选择部署模式", [
+            ("单机部署", "callback 与网关同进程（默认）"),
+            ("分离部署", "本机作为 callback 连接远程网关，网关侧轮询"),
+        ], default=default_deploy)
+
+        # openapi 是 config 派生本机网关地址的前提（键名泛化归 tasks 6.2）
+        self.env.set('FEISHU_SEND_MODE', 'openapi')
+
+        if self.deploy_idx == 0:
+            self.confirm_clear_gateway_config("切换到单机模式")
+        else:
+            # 分离部署：网关地址必填（http(s) 网关回调 / ws(s) 隧道，
+            # 推荐后者——callback 无需公网可达）
+            existing_gateway = self.env.get_gateway_url()
+
+            def _validate_gateway_url(v):
+                if ' ' in v:
+                    return "地址中不能包含空格"
+                if not (v.startswith('http://') or v.startswith('https://')
+                        or v.startswith('ws://') or v.startswith('wss://')):
+                    return "请输入 http://、https://、ws:// 或 wss:// 开头的地址"
+                return None
+
+            gateway_url = TerminalUI.input_or_keep(
+                "GATEWAY_URL", existing=existing_gateway, required=True,
+                hint="远程网关地址，推荐 ws:// 格式（WS 隧道，本机无需公网）",
+                validate=_validate_gateway_url)
+            self.env.set('GATEWAY_URL', gateway_url)
+            if self.env.get('FEISHU_GATEWAY_URL'):
+                self.env.set('FEISHU_GATEWAY_URL', '')
+
+        self._configure_login()
+
+    def public_callback_url_hint(self):
+        return None   # 事件经 Long-Poll 拉取，无回调订阅
+
+    def _read_token_record(self):
+        """无副作用直读 token 文件（store.initialize 会 makedirs）。
+        解析单源在 atomic_load_json；读取异常（含编码错误）在此
+        当"无有效登录"引导重扫——store 不做此容错（空 dict 会触发
+        写路径覆盖原数据），向导是交互进程才有此策略"""
+        try:
+            data = atomic_load_json(
+                os.path.join(self.runtime_dir, 'wechat_token.json'))
+        except (OSError, ValueError):
+            # UnicodeDecodeError ⊂ ValueError：非 UTF-8 文件等
+            return None
+        token, owner = data.get('bot_token'), data.get('owner_id')
+        if isinstance(token, str) and isinstance(owner, str) and token and owner:
+            return (token, owner)
+        return None
+
+    def _configure_login(self):
+        """扫码登录：结果暂存 _staged_login，finalize 才落盘"""
+        TerminalUI.print_section("微信登录")
+
+        from platforms.wechat_login import login
+        from platforms.wechat_ilink_client import DEFAULT_BASE_URL
+
+        existing_login = self._read_token_record()
+
+        if existing_login:
+            _token, owner_id = existing_login
+            TerminalUI.print_info(f"当前已登录 owner: {owner_id[:24]}...")
+            choice = TerminalUI.select_option("如何处理当前登录？", [
+                ("保留", "沿用当前微信账号，跳过扫码"),
+                ("重新扫码", "切换微信账号——旧凭据即刻作废且不可恢复"),
+            ])
+            if choice == 0:
+                self.env.set('WECHAT_OWNER_ID', owner_id)
+                return
+
+        TerminalUI.print_info("请在终端展示的二维码有效期内用微信扫码确认")
+        result = login(DEFAULT_BASE_URL, interactive=True)
+        if not result:
+            TerminalUI.print_error("扫码登录失败或超时，请重试初始化")
+            sys.exit(1)
+        bot_token, owner_id = result
+
+        # 暂存而非立即落盘——中途取消零残留
+        self._staged_login = (bot_token, owner_id)
+        self.env.set('WECHAT_OWNER_ID', owner_id)
+        TerminalUI.print_success(f"登录成功，owner: {owner_id[:24]}...")
+        # 扫码成功即提示激活（不接 login 的步骤编号——中间隔向导
+        # 与重启输出，编号链会断）
+        TerminalUI.print_info(
+            "下一步：服务启动后，在微信中给 bot 发送 /bind 完成绑定激活"
+            "（若答复「当前没有待完成的注册绑定」则已自动续期，无需操作）")
+
+    def finalize(self):
+        """提交暂存的登录结果，覆盖即切账号；失败退出（重跑重扫即可）"""
+        if not self._staged_login:
+            return
+        bot_token, owner_id = self._staged_login
+        try:
+            from stores.wechat_token_store import WeChatTokenStore
+            store = WeChatTokenStore.initialize(self.runtime_dir)
+            save_ok = store.save(bot_token, owner_id)
+        except OSError as e:
+            TerminalUI.print_error(f"runtime 目录不可用：{e}")
+            save_ok = False
+        if not save_ok:
+            TerminalUI.print_error(
+                "token 落盘失败：.env 已写入新配置但微信 token 未落盘，"
+                "修复 runtime 目录权限后重跑初始化即可完成（需重新扫码）")
+            sys.exit(1)
+        self._staged_login = None
+
+
+# =============================================================================
+# SetupInit — 主编排器
+# =============================================================================
+
+class SetupInit:
+    """交互式初始化全流程编排"""
+
+    def __init__(self, source_dir):
+        self.source_dir = source_dir
+        self.env = EnvManager(
+            os.path.join(source_dir, '.env'),
+            os.path.join(source_dir, '.env.example'))
+        self.deps = DependencyChecker()
+        self.hook_path = os.path.join(source_dir, 'src', 'hook-router.sh')
+        self.enabled_agents = ['claude']
+        self.service = ServiceManager(source_dir)
+
+    def run(self):
+        """执行完整初始化流程"""
+        # 准备 .env
+        self.env.prepare()
+        self.env.load()
+
+        # 获取服务运行状态
+        state = self.service.get_state()
+        self.running_port = str(state.get('port', ''))
+        self.running_socket = state.get('socket_path', '')
+        self.service_running = bool(state.get('pid'))
+
+        # 标题横幅（特殊格式，不走 print_section）
+        TerminalUI.print_banner("code-anywhere - 初始化配置")
+
+        # 1-6: 配置 .env（全部 self._configure_* 步骤；平台差异统一委托
+        # platform_cfg configurator）。connection 写入的部署模式供 identity
+        # 与 url_hint 读取
+        self._configure_im_platform()
+        self._configure_platform_connection()
+        self._configure_platform_identity()
+        self._configure_callback_service()
+        self._configure_session_settings()
+        self._configure_agent_commands()
+
+        # 确认写入
+        TerminalUI.print_section("保存配置")
+        TerminalUI.select_action_or_exit("是否将以上配置写入文件？", options=[
+            ("确认写入", self.env.env_file),
+            ("取消", "放弃所有配置并退出"),
+        ])
+        self.env.save()
+        TerminalUI.print_success(f"配置已写入 {self.env.env_file}")
+        self._finalize_platform()
+
+        TerminalUI.print_banner("环境部署")
+
+        # 7: 依赖检测
+        if not self.deps.check_all(self.enabled_agents):
+            TerminalUI.print_error("依赖检测失败，请先安装缺失的依赖")
+            sys.exit(1)
+
+        # 8: SDK 安装引导（平台动作钩子）
+        self._install_platform_sdk()
+
+        # 9: 持久化 Python 路径
+        self.env.load()  # 重新加载（可能被其他步骤修改）
+        self.env.set('PYTHON_PATH', sys.executable)
+        self.env.save()
+
+        # 10: Hook 配置（hook timeout 根据用户配置的 PERMISSION_REQUEST_TIMEOUT 动态计算）
+        try:
+            server_timeout = int(self.env.get('PERMISSION_REQUEST_TIMEOUT') or '600')
+        except ValueError:
+            server_timeout = 600
+        for configurator in self._get_hook_configurators():
+            configurator.configure(server_timeout=server_timeout)
+
+        # 11: 启动服务（finalize 失败已在上游 sys.exit，走到这里即干净收尾）
+        self.service.restart()
+
+        # 12: 完成提示
+        TerminalUI.print_section("初始化完成")
+        TerminalUI.print_success(f"{TerminalUI.BOLD}配置已完成{TerminalUI.NC}")
+        TerminalUI.print_text()
+        TerminalUI.print_text(f"配置文件: {self.env.env_file}")
+        TerminalUI.print_text("服务管理: ./setup.sh start|stop|restart|status")
+        TerminalUI.print_text()
+        TerminalUI.print_dim("可通过 ./setup.sh init 重新配置，或直接编辑 .env 后 ./setup.sh restart")
+        TerminalUI.print_text()
+
+    def _get_hook_configurators(self):
+        """根据 self.enabled_agents 返回对应的 hook 配置器列表"""
+        configurators = []
+        if 'claude' in self.enabled_agents:
+            configurators.append(ClaudeHookConfigurator(
+                self.hook_path,
+                os.path.join(os.path.expanduser('~'), '.claude', 'settings.json')))
+        if 'codex' in self.enabled_agents:
+            configurators.append(CodexHookConfigurator(
+                self.hook_path,
+                os.path.join(os.path.expanduser('~'), '.codex', 'hooks.json')))
+        if not configurators:
+            configurators.append(ClaudeHookConfigurator(
+                self.hook_path,
+                os.path.join(os.path.expanduser('~'), '.claude', 'settings.json')))
+        return configurators
+
+    # --- .env 配置步骤 ---
+    def _configure_im_platform(self):
+        TerminalUI.print_section("IM 平台")
+        existing = self.env.get('IM_PLATFORM') or 'feishu'
+        idx = TerminalUI.select_option("选择 IM 平台", [
+            ("飞书", "应用凭证 + 授权卡片（默认）"),
+            ("微信", "扫码登录即绑定（单机单 owner 部署）"),
+        ], default=0 if existing == 'feishu' else 1)
+        platform = 'feishu' if idx == 0 else 'wechat'
+        self.env.set('IM_PLATFORM', platform)
+        if platform == 'wechat':
+            self.platform_cfg = WeChatConfigurator(
+                self.env, self.deps, self.source_dir)
+        else:
+            self.platform_cfg = FeishuConfigurator(
+                self.env, self.deps, self.source_dir)
+
+    def _configure_platform_connection(self):
+        self.platform_cfg.configure_connection()
+
+    def _configure_platform_identity(self):
+        self.platform_cfg.configure_identity()
+
     def _configure_callback_service(self):
         TerminalUI.print_section("回调服务")
 
@@ -1708,14 +2077,19 @@ class SetupInit:
                                             hint="本机监听端口，服务启动后占用此端口接收回调请求", validate=_validate_port)
 
             # 端口占用检测
-            if self._check_port_in_use(port):
+            in_use, suspected = self._check_port_in_use(port)
+            if in_use:
                 if self.running_port == port:
                     break
                 elif self.service_running and not self.running_port:
                     break
                 else:
-                    TerminalUI.print_warning(f"端口 {port} 当前已被占用")
-                    choice = TerminalUI.select_option("端口已被占用，如何处理？", [
+                    if suspected:
+                        TerminalUI.print_warning(f"端口 {port} 连接超时或检测异常，无法确认空闲，保守视为占用"
+                                                 "（监听进程可能不响应新连接）")
+                    else:
+                        TerminalUI.print_warning(f"端口 {port} 当前已被占用")
+                    choice = TerminalUI.select_option("端口不可用，如何处理？", [
                         ("重新输入端口", "换一个未被占用的端口"),
                         ("继续使用", "启动服务前自行确保该端口可用"),
                     ])
@@ -1731,13 +2105,7 @@ class SetupInit:
         # 需要公网地址的场景：
         #   - 单机 + 无 lark-oapi（HTTP 回调模式）：用户可直接拿此地址配置飞书事件订阅
         #   - 分离 + HTTP 模式：网关需要回调 callback 服务
-        needs_public_url = False
-        if self.deploy_idx == 0 and not self.has_lark_oapi:
-            needs_public_url = True
-        elif self.deploy_idx == 1:
-            actual_gateway = self._get_gateway_url()
-            if actual_gateway and not actual_gateway.startswith('ws'):
-                needs_public_url = True
+        public_url_hint = self.platform_cfg.public_callback_url_hint()
 
         default_url = f"http://localhost:{port}"
         existing_url = self.env.get('CALLBACK_SERVER_URL')
@@ -1749,15 +2117,9 @@ class SetupInit:
                 return "请输入 http:// 或 https:// 开头的地址"
             return None
 
-        if needs_public_url:
-            if self.deploy_idx == 0:
-                url_hint = ("HTTP 回调模式需要服务地址可被公网访问\n"
-                            "请填入公网可达地址，后续请使用该地址配置飞书开放平台的事件订阅地址")
-            else:
-                url_hint = ("分离部署的 HTTP 连接模式需要服务地址可被网关访问\n"
-                            "请填入网关可达的地址")
+        if public_url_hint:
             url = TerminalUI.input_or_keep("CALLBACK_SERVER_URL", existing=existing_url or default_url, required=True,
-                                           hint=url_hint, validate=_validate_url)
+                                           hint=public_url_hint, validate=_validate_url)
             self.env.set('CALLBACK_SERVER_URL', url)
             if 'localhost' in url or '127.0.0.1' in url:
                 TerminalUI.print_warning("当前模式需要公网可达地址，localhost 可能无法正常工作")
@@ -1810,72 +2172,42 @@ class SetupInit:
             except (socket.error, OSError):
                 pass
 
-    def _configure_session_mode(self):
-        TerminalUI.print_section("会话模式")
-        modes = ['message', 'thread', 'group']
-        existing_mode = self.env.get('FEISHU_SESSION_MODE')
-        default_mode = modes.index(existing_mode) if existing_mode in modes else 0
+        def _validate_positive_int(v):
+            try:
+                if int(v) <= 0:
+                    raise ValueError
+            except ValueError:
+                return "请输入正整数"
+            return None
 
-        mode_idx = TerminalUI.select_option("选择会话模式", [
-            ("message", "普通模式，所有会话消息在同一个聊天窗口中"),
-            ("thread", "话题模式，每个会话收敛到独立话题"),
-            ("group", "群聊模式，每个会话自动创建独立群聊"),
-        ], default=default_mode)
+        results = TerminalUI.review_settings("权限请求配置", [
+            ("PERMISSION_REQUEST_TIMEOUT", self.env.get('PERMISSION_REQUEST_TIMEOUT') or '600', _validate_positive_int,
+             "权限请求超时秒数，超时后回退到终端交互"),
+        ], hint="Agent 触发权限请求时的超时行为；权限通知的延迟用 /notify permission delay 在线调整")
+        self.env.set('PERMISSION_REQUEST_TIMEOUT', results['PERMISSION_REQUEST_TIMEOUT'] or '600')
 
-        selected_mode = modes[mode_idx]
-        self.env.set('FEISHU_SESSION_MODE', selected_mode)
+    def _configure_session_settings(self):
+        """会话设置一屏聚合：默认目录（落点）→ 会话模式（呈现）"""
+        TerminalUI.print_section("会话设置")
 
-        if selected_mode in ('message', 'thread'):
-            def _validate_chat_id(v):
-                if ' ' in v:
-                    return "群聊 ID 中不能包含空格"
-                if not v.startswith('oc_'):
-                    return "群聊 ID 应以 oc_ 开头"
-                return None
+        def _validate_dir(v):
+            # 校验展开后的绝对性：~不存在的用户名 前缀会通过 startswith
+            # 但 expanduser 原样返回（变相相对路径），服务端会按进程
+            # cwd 落到错误位置
+            if not os.path.isabs(os.path.expanduser(v)):
+                return "请输入绝对路径（以 / 或 ~ 开头）"
+            return None
 
-            chat_id = TerminalUI.input_or_keep("FEISHU_CHAT_ID", existing=self.env.get('FEISHU_CHAT_ID'), required=False,
-                                            hint="指定消息发送到某个群聊（oc_ 开头的群聊 ID）\n不配置则默认发送到用户与机器人的私聊会话中",
-                                            validate=_validate_chat_id)
-            self.env.set('FEISHU_CHAT_ID', chat_id)
-        else:
-            TerminalUI.print_warning(f"群聊模式需要飞书应用开通应用身份的 {TerminalUI.BOLD}im:chat{TerminalUI.NC} 权限")
-            TerminalUI.print_dim("请确保已在飞书开放平台 -> 应用管理 -> 权限管理 中添加")
+        chat_dir = TerminalUI.input_or_keep(
+            'DEFAULT_CHAT_DIR', existing=self.env.get('DEFAULT_CHAT_DIR'),
+            required=False,
+            hint="配置后可直接发消息开启会话，无需引用通知消息\n"
+                 "该目录即默认会话的工作目录（请填入绝对路径），目录不存在将由服务启动时自动创建",
+            validate=_validate_dir)
+        self.env.set('DEFAULT_CHAT_DIR', chat_dir)
 
-            def _validate_days(v):
-                try:
-                    if int(v) < 0:
-                        raise ValueError
-                except ValueError:
-                    return "请输入非负整数"
-                return None
-
-            def _validate_bool(v):
-                if v.strip().lower() not in ('true', 'false'):
-                    return "请输入 true 或 false"
-                return None
-
-            results = TerminalUI.review_settings("群聊配置", [
-                ("FEISHU_GROUP_NAME_PREFIX", self.env.get('FEISHU_GROUP_NAME_PREFIX') or '', None,
-                 "群聊名称前缀，完整格式: {前缀} - #{序号} - {目录名} - {YYYYMMDD}"),
-                ("FEISHU_GROUP_DISSOLVE_DAYS", self.env.get('FEISHU_GROUP_DISSOLVE_DAYS') or '0', _validate_days,
-                 "空闲自动解散天数，0 = 不自动解散"),
-                ("FEISHU_GROUP_PREFIX_CHAT_ID",
-                 'true' if (self.env.get('FEISHU_GROUP_PREFIX_CHAT_ID') or '').lower() in ('true', '1', 'yes')
-                 else 'false', _validate_bool,
-                 "true = prompt 前附加 [来自群 oc_xxx]，让 Agent 识别来源群"),
-            ], hint="自动创建的群聊的命名、生命周期与 prompt 前缀")
-            self.env.set('FEISHU_GROUP_NAME_PREFIX', results['FEISHU_GROUP_NAME_PREFIX'])
-            self.env.set('FEISHU_GROUP_DISSOLVE_DAYS', results['FEISHU_GROUP_DISSOLVE_DAYS'] or '0')
-            self.env.set('FEISHU_GROUP_PREFIX_CHAT_ID',
-                         (results['FEISHU_GROUP_PREFIX_CHAT_ID'] or 'false').strip().lower())
-
-            existing_cowork = (self.env.get('FEISHU_GROUP_ALLOW_COWORK') or '').lower() in ('true', '1', 'yes')
-            cowork_idx = TerminalUI.select_option("是否开启群聊协作模式？", [
-                ("关闭", "仅会话创建者可在群内对话（默认）"),
-                ("开启", "群内所有成员均可参与对话，消耗创建者额度"),
-            ], default=1 if existing_cowork else 0,
-                hint="开启后群内消息会在 prompt 前附加发送者 ID（如 [来自群成员 ou_xxx]），便于 Agent 区分说话人")
-            self.env.set('FEISHU_GROUP_ALLOW_COWORK', 'true' if cowork_idx == 1 else 'false')
+        # 会话模式（消息呈现形态，平台差异）
+        self.platform_cfg.configure_session_mode()
 
     def _configure_agent_commands(self):
         TerminalUI.print_section("Agent 命令")
@@ -2047,67 +2379,41 @@ class SetupInit:
         else:
             self.env.set(template_key, '{cmd} {args}')
 
-    def _configure_permission(self):
-        TerminalUI.print_section("权限请求")
+    # --- 部署与收尾阶段的平台钩子 ---
 
-        def _validate_positive_int(v):
-            try:
-                if int(v) <= 0:
-                    raise ValueError
-            except ValueError:
-                return "请输入正整数"
-            return None
+    def _install_platform_sdk(self):
+        self.platform_cfg.install_sdk()
 
-        results = TerminalUI.review_settings("权限请求配置", [
-            ("PERMISSION_REQUEST_TIMEOUT", self.env.get('PERMISSION_REQUEST_TIMEOUT') or '600', _validate_positive_int,
-             "权限请求超时秒数，超时后回退到终端交互"),
-        ], hint="Agent 触发权限请求时的超时行为（通知延迟请使用 /notify delay 配置）")
-        self.env.set('PERMISSION_REQUEST_TIMEOUT', results['PERMISSION_REQUEST_TIMEOUT'] or '600')
+    def _finalize_platform(self):
+        """env.save() 之后的平台持久副作用（token 落盘等）"""
+        self.platform_cfg.finalize()
 
     # --- 辅助方法 ---
 
     @staticmethod
     def _check_port_in_use(port):
-        """检测端口是否被占用"""
+        """检测端口是否被占用，返回 (是否占用, 是否疑似占用)
+
+        以能否建立 TCP 连接为判据：
+        - 连接成功：确认占用
+        - 连接被拒（ECONNREFUSED）：无监听，可用
+        - 其余（超时、网络异常）：保守判为占用——监听进程可能已不
+          accept 新连接（如单线程服务阻塞），端口实际仍被监听，
+          误判为可用会导致服务启动时绑定失败；疑似仅影响提示语
+        """
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(0.5)
-                return s.connect_ex(('127.0.0.1', int(port))) == 0
+                rc = s.connect_ex(('127.0.0.1', int(port)))
         except Exception:
-            return False
-
-    def _install_lark_oapi_if_needed(self):
-        """单机模式 + 无 lark-oapi + 无 token 时引导安装"""
-        if self.has_lark_oapi:
-            return
-
-        # 重新加载 .env 检查部署模式
-        self.env.load()
-        gateway = self._get_gateway_url()
-        if gateway:
-            return  # 分离部署不需要
-
-        token = self.env.get('FEISHU_VERIFICATION_TOKEN')
-        if token:
-            return  # 有 token，用 HTTP 回调模式
-
-        TerminalUI.print_section("安装 lark-oapi")
-        TerminalUI.print_warning("单机模式未配置 Verification Token，需要安装 lark-oapi（长连接模式）")
-        TerminalUI.print_text()
-
-        if self.deps.check_python_version('3.8'):
-            idx = TerminalUI.select_option("是否现在安装 lark-oapi？", [
-                ("安装", "推荐，支持长连接模式，无需公网 IP"),
-                ("跳过", "启动后可能无法接收飞书事件"),
-            ])
-            if idx == 0:
-                self.deps.install_lark_oapi()
-            else:
-                TerminalUI.print_warning("跳过安装，启动后可能无法接收飞书事件")
-                TerminalUI.print_dim(f"手动安装: {sys.executable} -m pip install lark-oapi")
-        else:
-            TerminalUI.print_warning("当前 Python 版本低于 3.8，无法安装 lark-oapi")
-            TerminalUI.print_dim("请升级 Python 或在 .env 中配置 FEISHU_VERIFICATION_TOKEN")
+            # connect_ex 超时在新版 Python 返回 EAGAIN，旧版抛
+            # socket.timeout，两条路径统一落入疑似占用
+            return True, True
+        if rc == 0:
+            return True, False
+        if rc == errno.ECONNREFUSED:
+            return False, False
+        return True, True
 
 
 # =============================================================================
