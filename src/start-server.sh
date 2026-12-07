@@ -70,6 +70,38 @@ get_pid() {
     _state_read pid || { [ -f "$PID_FILE" ] && cat "$PID_FILE"; }
 }
 
+# 检查 pid 是否为存活且归属本目录的服务进程，否则返回 1
+# 用法: _pid_owned_by_project <pid>
+# 归属依据: 命令行含本目录路径——目录拷贝会连带 runtime/server.state，其中 pid
+#   可能指向其他目录的存活服务，仅凭 pid 存活会误认他人服务（init 豁免占用检测、stop 误停）
+# 命令行读取: Linux 读 /proc/<pid>/cmdline，不用 ps -p（busybox 的 ps 无 -p 选项、
+#   -o 无 command 字段，Alpine 默认未装 procps）；cmdline 不可读（hidepid）或无 /proc（macOS）时降级 ps
+# 存活判定: 不用 kill -0——对他人进程返回 EPERM，会把活服务误判为已退出
+_pid_owned_by_project() {
+    local pid="$1"
+    local cmd
+    # 非数字 pid（旧 PID 文件残留等）按不存在处理，同时避免拼接出越界 /proc 路径
+    case "$pid" in
+        *[!0-9]*) return 1 ;;
+    esac
+    if [ -r "/proc/$pid/cmdline" ]; then
+        # /proc/<tid>/cmdline 同样可读且与主进程相同，pid 恰被复用为线程 TID 时会误认
+        # （stop 会向该数值发信号，打到的是整个进程），核对 Tgid 只采信线程组长
+        [ "$(awk '/^Tgid:/{print $2}' "/proc/$pid/status" 2>/dev/null)" = "$pid" ] || return 1
+        cmd=$(cat "/proc/$pid/cmdline" 2>/dev/null | tr '\000' ' ')
+    elif [ -d "/proc/self" ] && [ ! -d "/proc/$pid" ]; then
+        # Linux 上 pid 目录不存在：已退出，或 hidepid 对当前用户隐藏（ps 同样查不到）
+        return 1
+    else
+        # 进程存活但命令行不在 /proc（Linux hidepid）或系统无 /proc（macOS），降级 ps
+        cmd=$(ps -p "$pid" -o command= 2>/dev/null)
+    fi
+    case "$cmd" in
+        *"${PROJECT_ROOT}/"*) return 0 ;;
+    esac
+    return 1
+}
+
 # 检查服务是否运行
 is_running() {
     local pid=$(get_pid)
@@ -77,14 +109,9 @@ is_running() {
         return 1
     fi
 
-    # 检查进程是否存在且归属本目录：目录拷贝会连带 runtime/server.state，
-    # 其中 pid 可能指向其他目录的存活服务，仅凭 pid 存活会误认他人服务
-    # （init 豁免占用检测、stop 误停），命令行含本目录路径才采信
-    local cmd
-    cmd=$(ps -p "$pid" -o command= 2>/dev/null)
-    case "$cmd" in
-        *"${PROJECT_ROOT}/"*) return 0 ;;
-    esac
+    if _pid_owned_by_project "$pid"; then
+        return 0
+    fi
     # 状态文件指向他人进程或进程已不存在，清理
     _state_clear
     return 1

@@ -23,6 +23,13 @@ logger = logging.getLogger(__name__)
 # 发送 / 表情 / 群操作失败时共用（网关端点早退文案与此字面相同）
 _SERVICE_UNAVAILABLE = 'Feishu API service not enabled'
 
+# 群成员变动事件：业务层只用它刷新群成员数缓存（需控制台订阅对应事件）
+_CHAT_MEMBER_EVENT_TYPES = frozenset({
+    'im.chat.member.user.added_v1',
+    'im.chat.member.user.deleted_v1',
+    'im.chat.member.user.withdrawn_v1',
+})
+
 
 def _determine_event_mode() -> str:
     """确定飞书事件接收模式
@@ -327,7 +334,7 @@ class FeishuAdapter(IMAdapter, GroupCapable):
 
     def handle_inbound_event(self, raw: Dict[str, Any],
                              verify_token: bool = True) -> Tuple[bool, dict]:
-        """飞书事件回调入口（URL 验证 / 消息事件 / 卡片回传交互）"""
+        """飞书事件回调入口（URL 验证 / 消息事件 / 群成员变动 / 卡片回传交互）"""
         from handlers.feishu import handle_feishu_request
         return handle_feishu_request(raw, skip_token_validation=not verify_token)
 
@@ -345,10 +352,11 @@ class FeishuAdapter(IMAdapter, GroupCapable):
         return response
 
     def parse_event(self, raw: Dict[str, Any]) -> Optional[IMEvent]:
-        """解析飞书事件（url_verification / 消息事件 / 卡片回调）为 IMEvent
+        """解析飞书事件（url_verification / 消息事件 / 群成员变动 / 卡片回调）为 IMEvent
 
-        字段提取逻辑与 handlers/feishu/__init__.py 原实现逐字段一致，
-        迁移历史见该文件 _handle_message_event。
+        字段提取逻辑与 handlers/feishu/__init__.py 原实现逐字段一致（仅
+        多一层类型收口：header 非字典按 {} 读，event_type / event_id 非字符串
+        置空），迁移历史见该文件 _handle_message_event。
         """
         from handlers.feishu.content import (build_mention_resolution,
                                              extract_message_text)
@@ -359,9 +367,13 @@ class FeishuAdapter(IMAdapter, GroupCapable):
             event.raw = raw
             return event
 
-        header = raw.get('header', {})
-        event_type = header.get('event_type', '')
-        event_id = header.get('event_id', '')
+        # 非字符串一律置空（伪造报文）：后续的类型判断与去重键才不用逐处设防
+        header = raw.get('header')
+        header = header if isinstance(header, dict) else {}
+        event_type = header.get('event_type')
+        event_type = event_type if isinstance(event_type, str) else ''
+        event_id = header.get('event_id')
+        event_id = event_id if isinstance(event_id, str) else ''
 
         if event_type == 'im.message.receive_v1':
             message = raw.get('event', {}).get('message', {})
@@ -407,6 +419,16 @@ class FeishuAdapter(IMAdapter, GroupCapable):
             event.operator_open_id = operator.get('open_id', '')
             event.operator_user_id = operator.get('user_id', event.operator_open_id)
             event.operator_id_values = [v for v in operator.values() if v]
+            return event
+
+        if event_type in _CHAT_MEMBER_EVENT_TYPES:
+            inner = raw.get('event')
+            chat_id = inner.get('chat_id') if isinstance(inner, dict) else ''
+            event = IMEvent(IMEventKind.CHAT_MEMBER)
+            event.raw = raw
+            event.event_id = event_id
+            # 非字符串视同空（伪造报文），handler 据此跳过刷新
+            event.chat_id = chat_id if isinstance(chat_id, str) else ''
             return event
 
         # 其他飞书事件类型：不认识，交还调用方兜底

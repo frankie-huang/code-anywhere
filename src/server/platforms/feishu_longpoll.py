@@ -7,6 +7,9 @@
     - 使用 lark_oapi.ws.Client 建立 WebSocket 长连接
     - SDK 内置自动重连和心跳维护
     - 消息事件 (im.message.receive_v1): 使用 register_p2_customized_event 接收原始 dict
+    - 群成员变动 (im.chat.member.user.added_v1 / deleted_v1 /
+      withdrawn_v1): 同上；需控制台订阅，未订阅时不推送、
+      群成员数缓存靠 TTL 兜底
     - 卡片回调 (card.action.trigger): 使用 register_p2_card_action_trigger 接收并返回响应
     - Patch SDK 以支持 CARD 类型消息（SDK 1.5.x 未实现此分支）
 
@@ -166,9 +169,13 @@ def _patch_ws_client_card_handling() -> None:
     logger.info("[feishu-lp] Patched WSClient._handle_data_frame for CARD support")
 
 
-# 需要监听的飞书事件类型（通过 register_p2_customized_event 注册）
+# 需要监听的飞书事件类型（通过 register_p2_customized_event 注册）。
+# 群成员变动事件需在控制台订阅，未订阅时平台不推送、代码无感知（缓存靠 TTL 兜底）
 _SUBSCRIBED_EVENTS = [
     'im.message.receive_v1',
+    'im.chat.member.user.added_v1',
+    'im.chat.member.user.deleted_v1',
+    'im.chat.member.user.withdrawn_v1',
 ]
 
 

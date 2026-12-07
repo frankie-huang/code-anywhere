@@ -5,6 +5,7 @@ Feishu Handler - 飞书事件处理器
     - URL 验证（type: url_verification）
     - 消息事件（im.message.receive_v1）
     - 卡片回传交互（card.action.trigger）
+    - 群成员变动（im.chat.member.user.added_v1 / deleted_v1 / withdrawn_v1）
     - 发送消息（/gw/feishu/send）
 
 WebSocket 隧道支持：
@@ -20,15 +21,19 @@ from typing import Tuple
 from platforms import get_im_adapter
 from platforms.models import IMEvent, IMEventKind
 from utils.concurrency import run_in_background
+from utils.ttl_cache import TTLCache
 from services.session_facade import SessionFacade
 from services.command_core import (
     SESSION_NOT_FOUND_HINT, get_agent_slash_commands, parse_command_name)
 
 # 本模块实际使用的内部 import
+from .group import (
+    get_group_member_count, invalidate_group_member_cache,
+    mark_member_event_subscribed,
+)
 from .utils import (
-    _COLLABORATOR_ALLOWED_COMMANDS,
-    _sanitize_user_content, _log_message_event,
-    _is_multi_person_group, _get_gateway_ws_url,
+    _COLLABORATOR_ALLOWED_COMMANDS, _sanitize_user_content,
+    _log_message_event, _get_gateway_ws_url,
     find_binding, _find_cowork_owner,
 )
 from .message import _send_notice_message, _send_help_card
@@ -48,20 +53,22 @@ from .notify import _handle_notify_command
 
 # 对外公开 API（外部通过 from handlers.feishu import ... 使用）
 # __all__ 同时让 pyflakes 知道这些 re-export 是有意为之
-from .group import (  # noqa: F401
-    handle_add_typing, handle_create_group,
-    handle_remove_typing, handle_send_message,
-    handle_card_action_register,
+from .gateway import (  # noqa: F401
+    handle_add_typing, handle_remove_typing, handle_send_message,
 )
+from .group import handle_create_group  # noqa: F401
 
 __all__ = [
     'handle_feishu_request',
     'handle_add_typing', 'handle_create_group',
     'handle_remove_typing', 'handle_send_message',
-    'handle_card_action_register',
 ]
 
 logger = logging.getLogger(__name__)
+
+# 消息事件幂等去重缓存：TTL 10 分钟覆盖平台重推间隔（实测约 20 秒），
+# 2048 条上限防内存增长（FIFO 淘汰语义见 TTLCache 注释）
+_message_dedup_cache = TTLCache(ttl=600, max_size=2048, name='feishu-message-dedup')
 
 
 def handle_feishu_request(data: dict, skip_token_validation: bool = False) -> Tuple[bool, dict]:
@@ -71,6 +78,8 @@ def handle_feishu_request(data: dict, skip_token_validation: bool = False) -> Tu
         - url_verification: URL 验证
         - im.message.receive_v1: 消息接收事件
         - card.action.trigger: 卡片回传交互事件
+        - im.chat.member.user.added_v1 / deleted_v1 / withdrawn_v1
+          （群成员变动，刷新成员数缓存）
 
     Args:
         data: 请求 JSON 数据
@@ -91,13 +100,35 @@ def handle_feishu_request(data: dict, skip_token_validation: bool = False) -> Tu
         logger.warning("[feishu] Invalid verification token")
         return False, {'success': False, 'error': 'Invalid verification token'}
 
+    # 现象：事件订阅是 at-least-once，处理超时未 ACK 时平台会重推同一
+    #       event_id，同一句 prompt 被二次入队。
+    # 修复：消息事件按 event_id 幂等去重，重复事件丢弃并返回成功，让平台
+    #       停止重推。放在 token 校验之后，鉴权失败的请求不占用 event_id。
+    # 边界：卡片回调不去重——其响应体承载 toast / 卡片更新，重推时需要
+    #       重新执行才能拿到，副作用由各处理器自行保证幂等。
     if event and event.kind == IMEventKind.MESSAGE:
-        _handle_message_event(event)
+        message_event_id = event.event_id   # parse_event 已保证为 str
+        if message_event_id:
+            if not _message_dedup_cache.add(message_event_id, 1):
+                logger.info(f"[feishu] Duplicate event dropped, event_id={message_event_id}")
+                return True, {'success': True}
+
+        # 处理抛异常时撤销登记：异常冒出后传输层回失败、平台重推，若键仍在
+        # 缓存，重推会被当作重复丢弃，这条消息就彻底丢了
+        try:
+            _handle_message_event(event)
+        except Exception:
+            _message_dedup_cache.pop(message_event_id, None)
+            raise
         return True, {'success': True}
 
     # 卡片回传交互事件
     if event and event.kind == IMEventKind.CARD_ACTION:
         return _handle_card_action(event)
+
+    # 群成员变动：同步失效 + 后台回填该群的成员数缓存
+    if event and event.kind == IMEventKind.CHAT_MEMBER:
+        return _handle_chat_member_event(event)
 
     # 未处理的飞书事件类型或其他请求
     event_type = data.get('header', {}).get('event_type', '')
@@ -154,6 +185,32 @@ def _handle_url_verification(data: dict) -> Tuple[bool, dict]:
     challenge = data.get('challenge', '')
     logger.info(f"[feishu] URL verification, challenge: {challenge[:20]}...")
     return True, {'challenge': challenge}
+
+
+def _handle_chat_member_event(event: IMEvent) -> Tuple[bool, dict]:
+    """群成员变动事件：标记已订阅、同步失效该群缓存、后台回填
+
+    标记：收到事件即说明飞书应用订了成员事件，此后成员数缓存用长 TTL
+    （见 group.py 缓存注释）。pop 同步做——事件应答后到达的消息不会读到
+    旧人数；回填放后台——不让 ACK 等查询。
+
+    Args:
+        event: CHAT_MEMBER 事件，chat_id 由 parse_event 填好
+
+    Returns:
+        (True, {'success': True})：响应体无业务语义，恒为成功
+    """
+    if event.chat_id:
+        mark_member_event_subscribed()
+        invalidate_group_member_cache(event.chat_id)
+        try:
+            run_in_background(get_group_member_count, (event.chat_id,))
+        except Exception:
+            # 派发失败：失效已生效、缓存保持冷，下条消息自己冷查；
+            # 不让异常冒出破坏 ACK（平台会重推一个已完成失效的事件）
+            logger.exception("[feishu] member-count refresh dispatch failed: chat=%s", event.chat_id)
+        logger.info(f"[feishu] Group member changed, member-count cache invalidated: chat={event.chat_id}")
+    return True, {'success': True}
 
 
 def _handle_message_event(event: IMEvent):
@@ -218,9 +275,13 @@ def _handle_message_event(event: IMEvent):
             run_in_background(_send_notice_message, (chat_id, hint, message_id))
         return
 
-    # group 模式下多人群需要 @bot，单人群（owner + bot）不需要
-    if chat_type == 'group' and not is_at_bot:
-        if binding.get('session_mode') == 'group' and _is_multi_person_group(chat_id):
+    # group 模式下多人群需要 @bot，单人群（owner + bot）不需要。
+    # 拿不到成员数时按多人群处理（要求 @bot）：宁可多要求，不在真多人群里乱回
+    if chat_type == 'group' and not is_at_bot and binding.get('session_mode') == 'group':
+        member_count = get_group_member_count(chat_id)
+        if member_count is None:
+            logger.warning("[feishu] Failed to get member count for %s, defaulting to multi-person", chat_id)
+        if member_count is None or member_count > 1:
             logger.debug("[feishu] Ignored non-@bot message in multi-person group: chat=%s msg=%s",
                          chat_id, message_id)
             return

@@ -4,6 +4,62 @@ All notable changes to this project will be documented in this file.
 
 ## [Released]
 
+### Fixed - 2026-12-06
+
+#### `start-server.sh` 在 busybox 环境（Alpine 默认）永远判定服务未运行
+
+- **现象**：Alpine 容器里 `./setup.sh init` / `start` 拉起服务后第 1 秒就报启动失败（服务实际存活）；`stop` / `status` 永远说「未运行」；状态文件被反复清掉，每次 start 都再起一个实例直到撞端口，只能手动 kill
+- **根因**：`is_running` 用 `ps -p "$pid" -o command=` 读进程命令行做目录归属判定，busybox 的 `ps` 没有 `-p` 选项、`-o` 也没有 `command` 字段，报错被 `2>/dev/null` 吞掉后命令行为空——不仅判未运行，还顺手清掉 `runtime/server.state`
+- **修复**：归属判定提为 `_pid_owned_by_project`：Linux 直读 `/proc/<pid>/cmdline`，并核对 `/proc/<pid>/status` 的 `Tgid`——线程 TID 的 cmdline 同样可读且与主进程相同，而 `kill <tid>` 打到的是整个进程，`stop` 会误伤；pid 目录不存在直接判未运行；无 `/proc`（macOS）或 cmdline 不可读时回退原 `ps -p` 查询。不用 `kill -0` 探活（对他人进程返回 EPERM 会把活服务判死）；非数字 pid 直接判未运行；cmdline 经 `cat 2>/dev/null | tr` 读取，进程在检查中途退出时不向 stderr 泄露报错。顺带覆盖没装 `ps` 的精简镜像（debian / ubuntu slim）。CLAUDE.md 跨平台兼容表补「按 pid 查进程命令行」一行
+- **验证**：Alpine 3.25 容器（busybox 1.38）对拍——原版 `state` 输出 `{}` 且清状态，修后输出状态 JSON 且保留；`ps` 恒失败条件下归属进程 / 已退出 pid / 无关进程 / 僵尸进程四类路径均未调用 `ps`。macOS 13.7.8（BSD ps、bash 3.2）实机验证无 `/proc` 分支：完整脚本 `state` 子命令四类用例（归属进程返回 JSON，已退出 / 无关 / 非数字 pid 返回 `{}` 并清状态）通过，新测试 6 通过 1 跳过（线程 TID 用例仅 Linux）。降权查询 root 起的服务（`kill -0` 会 EPERM）仍能识别——该项为 `setpriv` 实机验证，不在单测范围。新增 `tests/test_start_server_is_running.py`：提取两个函数注入 stub、以真实进程钉住以上判定（含目录拷贝不归属；Linux 额外覆盖线程 TID，并以恒失败的 `ps` 垫片断言全程不咨询 `ps`），脚本经 stdin 以 UTF-8 喂给 bash、C locale 下可跑；变异验证——旧 `ps -p` 逻辑、去掉 Tgid 核对、禁用死 pid 分支、归属路径改问 `ps`（含 `command ps`）、删掉数字守卫、归属匹配去掉尾部 `/` 六种改法均被对应用例抓住。codex 三轮评审 + 终审两遍；已裁决不改：前导零 pid（仅手工编辑旧 `server.pid` 可产生）在 Linux 判未运行
+
+#### `permission.sh` 延迟通知的「进程被 reparent」检测在 busybox 环境静默失效
+
+- **现象**：只有 busybox `ps` 的环境（Alpine 默认）里，权限通知延迟等待期间的检测 2——hook 进程的父进程是否已变（说明 Claude 已退出）——拿到空值直接跳过。同一循环的另两路检测（`kill -0` 探测原父进程、transcript 查 `tool_result`）不受影响，是降级不是失效
+- **根因**：`ps -o ppid= -p $$`——busybox 的 `ps` 没有 `-p` 选项，报错被 `2>/dev/null` 吞掉后恒为空
+- **修复**：新增 `get_ppid`：Linux 用内建 `read` 读 `/proc/<pid>/stat`（读到文件尾，comm 含空格、括号或换行都不会取错字段——按最后一个 `)` 定位），只用 Bash 内建命令、不再启动 `ps` 和 `tr`；无 `/proc` 的 macOS 保留原 `ps` 查询；取不到或 pid 非数字时返回 1。检测 2 改为调用它。CLAUDE.md 跨平台兼容表的「按 pid 查进程信息」一行扩写到覆盖父进程查询
+- **验证**：主机（glibc）上自身、comm 为 `a) b (c)` 的进程、已退出 pid 三种输入与 `/proc/<pid>/status` 的 `PPid` 一致；Alpine 3.25 容器（busybox 1.38）原写法拿到空、新写法正确；macOS 13.7.8（bash 3.2、BSD ps）与 `ps` 原句及 `$PPID` 一致。codex 一轮评审；未加单测（失败形态只是少一路节省通知的检测，另两路仍在）
+
+### Fixed - 2026-12-05
+
+#### 微信通知模板在非 GNU sed 环境（Alpine / macOS）渲染为空
+
+- **现象**：非 GNU sed 的环境——Alpine（`/bin/sed -> busybox`）与 macOS（自带 BSD sed）——下微信的权限审批、问卷、任务完成三种通知模板全部渲染成空串（2026-09-24 `7c7cfec` 引入后一直如此）。任务完成通知表现为网关 400（`missing content`）且终端用户无感知——stop 走后台发送、stderr 被丢弃，本地 hook 日志只留下一条 400 响应记录、看不到 sed 报错；问卷在本地判空返回 1 后，`permission.sh` 改发的降级权限通知同样为空，被网关拒后回退终端
+- **根因**：`wechat.sh` 模板后处理用了 `sed -e :a -e '/^\n*$/{$d;N;ba}'`（删尾部空行）——`ba` 是「跳转到标签 a」，标签名后紧跟块闭合 `}`（合起来 `ba}`）是 GNU sed 的扩展解析；POSIX 只保证换行结束标签名，busybox 与 BSD sed 把 `a}` 整个当成标签名，`{` 块未闭合而报 `unterminated {`、输出为空。该退出码又被渲染函数末尾的 `printf` 覆盖成 0，Shell 侧无从察觉
+- **修复**：后处理改为纯 awk（压缩 3+ 连续空行为 2 个、去尾部空行），不再依赖 sed 方言；渲染函数内两处 awk 失败直接返回 1，不再被末尾 `printf` 覆盖，模板变量改经 env 只注入 awk 进程；`_wechat_send_permission_notification` 与 `_wechat_send_stop_notification` 补渲染结果判空（与 ask_question 对齐）——主模板渲染失败或最终文本为空时拦截发送。CLAUDE.md 跨平台兼容表补「sed GNU 扩展语法」一行
+- **验证**：在 Alpine 3.24 / 3.25 容器（busybox sed）与 macOS 13.7.8（BSD sed）复现——原版 3 模板 × 2 档位全部输出 0 字节、退出码 0、stderr 报 `unterminated {`；修法在 gawk / mawk / busybox awk / BSD awk 四种实现下对拍逐字节一致——9 个模板 + 11 个边界输入 20 组、真实渲染函数 6 组。顺带确认 `ba }`（加空格）变体在 BSD sed 下仍报错，不可作为修法。新增 11 项单测钉住后处理语义、失败传播、模板变量不泄漏与发送前判空（跑在当前环境，方言回归靠跨平台表）。未在真实微信端到端验证发送
+
+### Refactored - 2026-12-04
+
+- `permission.sh` 决策输出函数合并：`output_decision_with_updated_input` 并入 `output_decision`（新增可选第五参 updatedInput），Claude 侧 decision JSON 改为按字段累积拼接，四种既有输出形态逐字不变；补 Server 响应解析层（`parse_socket_response`）与两处调用点的单测
+
+### Changed - 2026-12-03
+
+#### 群成员数缓存 TTL 按飞书应用是否订阅成员事件区分：未订阅回到 60 秒
+
+- **背景**：上一版把群成员数缓存 TTL 从 60 秒无条件延长到一天，但成员事件是可选订阅——应用未订阅时只能靠 TTL 感知成员变动，升级后新进成员被误放行的窗口从 60 秒扩大到一天，属回退
+- **改动**：缓存默认 TTL 回到 60 秒；进程收到过任一成员事件即标记为「应用已订阅」（平台只在应用订阅时才推送，一次即可判定），此后所有群成员数写入都用一天 TTL——成员变动时事件直接删缓存并立即后台重查，长 TTL 只兜事件丢失（长连接断线期间不补发）的情况。进群 / 退群 / 撤销三个事件必须都订：没订到的那种变动不会有事件来删缓存，旧人数会留一整天。依赖 `TTLCache` 的按条目 TTL 能力（37733e8）
+- **可感知变化**：应用未订阅成员事件时行为与升级前一致；已订阅则成员变动即时生效，成员数缓存一天（服务重启后到首次事件前仍为 60 秒，无正确性影响）
+
+#### 群成员变动事件补订「撤销拉用户进群」
+
+- **改动**：成员事件订阅表与解析表补上 `im.chat.member.user.withdrawn_v1`。飞书拉人进群时被拉人即时入群，「撤销邀请」实际效果是把他移出群（人数减一），与「用户退群」等价——漏订会让撤销后的群仍按旧人数过滤
+
+#### 群成员数改为事件驱动刷新，缓存 TTL 从 60 秒延长至一天
+
+- **背景**：群会话模式靠「群成员数 > 1 则要求 @机器人」过滤消息。成员数此前缓存 60 秒，几乎每条消息都冷查 `get_chat_info`（0.3–2.3 秒，是事件 ACK 耗时的最大块）；新进成员要等缓存过期才按多人群处理
+- **改动**：订阅「用户进群」`im.chat.member.user.added_v1` 与「用户退群」`im.chat.member.user.deleted_v1`（可选，需在开放平台配置并发版），事件到达时同步失效该群缓存、后台重查回填（ACK 不等查询）。未订阅时无事件触发，仅靠一天 TTL 兜底。群成员数的缓存与查询从 `utils.py` 收口到 `group.py`（`get_group_member_count` / `invalidate_group_member_cache`），「拿不到人数按多人群处理」的降级决策留在调用点。顺带：`parse_event` 对 `header` / `event_type` / `event_id` 做类型收口（伪造报文非字符串置空）
+- **可感知变化**：未订阅成员事件的部署，新进成员最长一天内仍按旧人数过滤（权限检查不变，只是少了一道 @机器人门槛）；订阅后成员变动即时生效
+- **验证**：新增 12 项单测——事件解析（含畸形报文）、订阅表一致性、查询缓存与失效、消息过滤三种决策、事件分发顺序与派发失败兜底；codex 三轮评审通过，评审侧用真实 SDK 离线验证了 dispatcher 对两种成员事件的投递。已知限制：并发回填时先发起的查询晚返回可能用旧值覆盖（窗口极窄、下次成员变动或重启自愈、无越权），已裁决不加锁
+
+### Fixed - 2026-12-02
+
+#### 飞书消息事件按 event_id 幂等去重，平台重推不再把同一 prompt 二次入队
+
+- **现象**：飞书事件订阅是 at-least-once，处理超 3 秒未 ACK 时平台会重推同一 `event_id`（实测约 20 秒后重推）。2026-11-23 一次群成员缓存冷启动撞上 `get_chat_info` 慢调用，ACK 耗时 4.5 秒，重推被当作新消息完整处理，同一句 prompt 入队两次并向用户发送了「已排队」提示
+- **修复**：`handle_feishu_request` 入口对消息事件按 `event_id` 幂等去重——重复投递丢弃并返回成功，让平台停止重推。去重位于 token 校验之后（鉴权失败的请求不占用 `event_id`），键取 `IMEvent.event_id`（经平台适配层抽象）。处理器抛异常时撤销登记并原样抛出，保留「失败→重推」的恢复路径。卡片回调不去重（响应体承载 toast / 卡片更新，重推需重新执行）。`TTLCache` 新增原子 `add()`（判重与写入同一把锁），缓存 TTL 10 分钟、2048 条 FIFO 上限
+- **验证**：新增 18 项单测——入口层（重复丢弃 / 键取自 IMEvent 而非原始报文 / 卡片不去重 / URL 验证与 token 失败不受影响 / 异常回滚后重推可再处理 / TTL 过期放行）与 `TTLCache.add` 层（并发同键只一份通过 / 过期覆盖 / 非严格模式 / FIFO 上限）；codex 三轮评审通过。已知限制：HTTP 回调模式下首次处理未完成期间若平台重推，重推先拿成功 ACK、首次随后失败时该消息丢失，当前长连接部署不触发此窗口
+
 ### Fixed - 2026-12-01
 
 #### ExitPlanMode 审批回显 updatedInput 时补回 updatedPermissions（始终允许规则被丢）

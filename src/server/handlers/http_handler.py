@@ -165,7 +165,7 @@ class HttpRequestHandler(BaseHTTPRequestHandler):
             send_json(self, status, response)
             return
 
-        # ===== IM 平台事件回调（兜底：URL 验证、消息事件、卡片回传交互）=====
+        # ===== IM 平台事件回调（兜底：URL 验证、消息事件、群成员变动、卡片回传交互）=====
         # 由当前平台 adapter 自行解析与分发，本层不感知平台细节
         handled, response = get_im_adapter().handle_inbound_event(data)
         if handled:

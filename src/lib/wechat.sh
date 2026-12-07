@@ -40,6 +40,7 @@ WECHAT_MAX_THINKING=500
 #   $1 - template_name 模板名（不含 .txt）
 #   $...- key=value 变量对
 # 输出: 渲染后的文本（stdout）
+# 返回: 0 成功, 1 模板缺失或渲染失败（awk 出错）
 render_wechat_template() {
     local template_name="$1"
     shift
@@ -60,17 +61,15 @@ render_wechat_template() {
     local content
     content=$(cat "$template_file")
 
-    # 逐个变量替换（awk index+substr 字面替换，通过 ENVIRON 避免特殊字符问题）
+    # 逐个变量替换（awk index+substr 字面替换，通过 ENVIRON 避免特殊字符问题）；
+    # 键值经 env 只注入 awk 进程，不进当前 shell（失败早退也无残留）
     local var_assign key value safe_key
     for var_assign in "$@"; do
         key="${var_assign%%=*}"
         value="${var_assign#*=}"
 
         safe_key=$(echo "$key" | tr -c 'a-zA-Z0-9_' '_')
-        export "WCT_KEY_${safe_key}"="{{${key}}}"
-        export "WCT_VAL_${safe_key}"="$value"
-
-        content=$(awk '
+        content=$(env "WCT_KEY_${safe_key}={{${key}}}" "WCT_VAL_${safe_key}=$value" awk '
         {
             k = ENVIRON["WCT_KEY_'"$safe_key"'"]
             v = ENVIRON["WCT_VAL_'"$safe_key"'"]
@@ -80,13 +79,12 @@ render_wechat_template() {
                 $0 = substr($0, i + length(k))
             }
             print out $0
-        }' <<< "$content")
-
-        unset "WCT_KEY_${safe_key}" "WCT_VAL_${safe_key}"
+        }' <<< "$content") || return 1
     done
 
-    # 后处理：压缩 3+ 连续空行为 2 个，去掉尾部空行
-    content=$(printf '%s' "$content" | awk 'BEGIN{bl=0} /^$/{bl++; if(bl<=2) print; next} {bl=0; print}' | sed -e :a -e '/^\n*$/{$d;N;ba}')
+    # 后处理：压缩 3+ 连续空行为 2 个、去尾部空行。纯 awk（sed 的 `ba}` 写法
+    # busybox / BSD sed 不认）；两处 awk 失败即返回，不被末尾 printf 覆盖
+    content=$(printf '%s\n' "$content" | awk '{ if ($0 == "") { bl++; next } for (i = 1; i <= (bl > 2 ? 2 : bl); i++) print ""; bl = 0; print }') || return 1
 
     printf '%s' "$content"
 }
@@ -119,6 +117,7 @@ _truncate_wechat_text() {
 # 参数:
 #   $1 - footer_hint (可选，自定义提示；空则用默认审批指引)
 # 输出: 完整通知文本（stdout）
+# 返回: 0 成功, 1 主模板渲染失败（段模板失败只缺段）
 _build_wechat_permission_text() {
     local footer_hint="${1:-引用此消息回复 y 允许 | n 拒绝 | a 始终允许 | s 中断}"
 
@@ -200,6 +199,7 @@ _build_wechat_ask_question_text() {
 #   $1 - response_json (Agent 响应 JSON)
 #   $2 - thinking (思考过程文本，可选)
 # 输出: 完整通知文本（stdout）
+# 返回: 0 成功, 1 主模板渲染失败（响应解析失败落默认文案、段模板失败只缺段）
 _build_wechat_stop_text() {
     local response_json="${1:-}"
     local thinking="${2:-}"
@@ -351,13 +351,18 @@ _wechat_send_user_prompt() {
 # _wechat_send_permission_notification - 发送权限审批通知
 # 参数:
 #   $1 - custom_footer_hint (可选，自定义底部提示)
+# 返回:
+#   0 - 发送成功
+#   1 - 渲染失败或发送失败（permission.sh 据此回退终端）
 _wechat_send_permission_notification() {
     local custom_footer_hint="${1:-}"
 
     local text
     text=$(_build_wechat_permission_text "$custom_footer_hint")
-    if [ $? -ne 0 ]; then
-        log_error "[wechat] Failed to build permission text"
+    # 渲染失败不一定返回非零退出码——读模板失败、模板为空时后续步骤照常
+    # 跑完，输出空串且退出码为 0；空文本会被网关拒掉，故退出码与空文本都查
+    if [ $? -ne 0 ] || [ -z "$text" ]; then
+        log_error "[wechat] Failed to build permission text (session=${SESSION_ID:-})"
         return 1
     fi
 
@@ -381,7 +386,7 @@ _wechat_send_ask_question() {
     local text
     text=$(_build_wechat_ask_question_text "$questions_json")
     if [ $? -ne 0 ] || [ -z "$text" ]; then
-        log_error "[wechat] Failed to build ask_question text"
+        log_error "[wechat] Failed to build ask_question text (session=${SESSION_ID:-})"
         return 1
     fi
 
@@ -403,12 +408,19 @@ _wechat_send_ask_question() {
 # 参数:
 #   $1 - response_json (Agent 响应内容 JSON)
 #   $2 - thinking (思考过程文本，可选)
+# 返回:
+#   0 - 发送成功
+#   1 - 渲染失败或发送失败（stop.sh 后台发送，不消费返回值，只留日志）
 _wechat_send_stop_notification() {
     local response_json="${1:-}"
     local thinking="${2:-}"
 
     local text
     text=$(_build_wechat_stop_text "$response_json" "$thinking")
+    if [ $? -ne 0 ] || [ -z "$text" ]; then
+        log_error "[wechat] Failed to build stop text (session=${SESSION_ID:-})"
+        return 1
+    fi
 
     send_wechat_text "stop" "$text"
 }

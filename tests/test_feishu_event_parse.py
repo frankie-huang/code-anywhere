@@ -505,6 +505,62 @@ class TestParseEvent(unittest.TestCase):
         # challenge 留在 raw 里由调用方按平台约定应答
         self.assertEqual(event.raw['challenge'], 'ch_test')
 
+    def test_chat_member_events(self):
+        """群成员进/出事件解析为 CHAT_MEMBER，只带 chat_id（业务层据此刷新成员数缓存）"""
+        for event_type in ('im.chat.member.user.added_v1', 'im.chat.member.user.deleted_v1',
+                            'im.chat.member.user.withdrawn_v1'):
+            raw = {'schema': '2.0',
+                   'header': {'event_id': 'evt_mem_0001', 'event_type': event_type},
+                   'event': {'chat_id': 'oc_test_chat', 'user_id': 'ou_test_user'}}
+            event = self._parse(raw)
+            self.assertEqual(event.kind, IMEventKind.CHAT_MEMBER, event_type)
+            self.assertEqual(event.chat_id, 'oc_test_chat')
+            self.assertEqual(event.event_id, 'evt_mem_0001')
+            # 消息字段保持默认：不会被误当成 MESSAGE 处理
+            self.assertEqual(event.message_id, '')
+            self.assertEqual(event.text, '')
+
+    def test_chat_member_missing_chat_id(self):
+        """成员事件缺 chat_id：仍解析为 CHAT_MEMBER，chat_id 为空串（handler 早退）"""
+        raw = {'header': {'event_type': 'im.chat.member.user.added_v1'}, 'event': {}}
+        event = self._parse(raw)
+        self.assertEqual(event.kind, IMEventKind.CHAT_MEMBER)
+        self.assertEqual(event.chat_id, '')
+
+    def test_chat_member_malformed_payloads(self):
+        """成员事件畸形报文：event 为 null / chat_id 非字符串 → chat_id 视同空，不抛"""
+        for event_body in (None, 'str', [{'chat_id': 'oc_x'}]):
+            raw = {'header': {'event_type': 'im.chat.member.user.added_v1'}, 'event': event_body}
+            event = self._parse(raw)
+            self.assertEqual(event.kind, IMEventKind.CHAT_MEMBER, event_body)
+            self.assertEqual(event.chat_id, '', event_body)
+        raw = {'header': {'event_type': 'im.chat.member.user.added_v1'},
+               'event': {'chat_id': 12345}}
+        self.assertEqual(self._parse(raw).chat_id, '')
+
+    def test_malformed_header_fields_normalized(self):
+        """header / event_type / event_id 非字典或非字符串（伪造报文）：源头置空，
+        不抛 TypeError；event_type 置空后按未知类型返回 None"""
+        self.assertIsNone(self._parse({'header': {'event_type': ['im.message.receive_v1']}}))
+        self.assertIsNone(self._parse({'header': 'str'}))
+        self.assertIsNone(self._parse({'header': None}))
+        # event_id 非字符串置空：消息事件仍解析，去重键为空
+        raw = {'header': {'event_type': 'im.message.receive_v1', 'event_id': {'x': 1}},
+               'event': {}}
+        event = self._parse(raw)
+        self.assertEqual(event.kind, IMEventKind.MESSAGE)
+        self.assertEqual(event.event_id, '')
+
+    def test_chat_member_events_are_subscribed(self):
+        """parse 能识别的成员事件必须在长连接订阅表里，否则 SDK 不注册 handler、事件无人接"""
+        from platforms.feishu_adapter import _CHAT_MEMBER_EVENT_TYPES
+        # feishu_longpoll 模块顶层初始化生产日志（建目录、开文件），只读环境会炸；
+        # 必须挡掉提供方 logging_config.setup_logging 再首次 import——patch
+        # platforms.feishu_longpoll.setup_logging 会先触发 import、为时已晚
+        with mock.patch('logging_config.setup_logging', return_value=mock.MagicMock()):
+            from platforms.feishu_longpoll import _SUBSCRIBED_EVENTS
+        self.assertTrue(set(_CHAT_MEMBER_EVENT_TYPES).issubset(set(_SUBSCRIBED_EVENTS)))
+
     def test_unknown_event_type_returns_none(self):
         self.assertIsNone(self._parse({'header': {'event_type': 'im.chat.updated_v1'}}))
 

@@ -26,6 +26,9 @@ class IMEventKind(object):
     DECISION = 'decision'
     # 平台连接验证（如飞书 URL 验证），由 adapter 内部处理，通常不进入业务层
     VERIFICATION = 'verification'
+    # 群成员变动（如飞书 im.chat.member.user.added_v1 / deleted_v1 /
+    # withdrawn_v1），业务层只用它刷新群成员数缓存，不进消息处理流程
+    CHAT_MEMBER = 'chat_member'
 
 
 class IMEvent(object):
@@ -33,6 +36,8 @@ class IMEvent(object):
 
     消息事件（kind=MESSAGE）字段：message_id / chat_id / chat_type / parent_id /
     message_type / sender_open_id / sender_user_id / text / is_at_bot
+
+    群成员变动（kind=CHAT_MEMBER）字段：仅 chat_id（业务层只用来刷新群成员数缓存）
 
     卡片回调（kind=CARD_ACTION）字段：action_value / action_name / form_value /
     card_message_id / operator_open_id / operator_user_id

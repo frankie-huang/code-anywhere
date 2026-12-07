@@ -132,7 +132,7 @@ def _handle_card_action(event: IMEvent) -> Tuple[bool, dict]:
 
     # 处理注册授权
     if action_type in ('approve_register', 'deny_register', 'unbind_register'):
-        from .group import handle_card_action_register
+        from .authorization import handle_card_action_register
         return handle_card_action_register(value)
 
     # 处理权限决策

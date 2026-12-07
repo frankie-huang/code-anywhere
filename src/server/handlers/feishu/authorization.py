@@ -11,7 +11,9 @@ notify_register_callback（与 register.py 共用）。
     - 卡片构建: _build_authorization_card / _build_register_status_card
     - 卡片发送: _send_authorization_card（HTTP 路径）/ _send_ws_authorization_card（WS 路径）
       / _notify_admin_of_registration（管理员通知）
-    - HTTP 授权结果（卡片回调入口）: handle_authorization_decision / handle_register_unbind
+    - 卡片回调分发（card.action.trigger 的注册类按钮）: handle_card_action_register
+      —— 按 mode（ws / http）与 action 分发到下面两组处理函数
+    - HTTP 授权结果: handle_authorization_decision / handle_register_unbind
     - WS 授权发起（ws_handler 调用）: handle_ws_registration / handle_ws_rebind_registration
     - WS 授权结果（卡片回调入口）: handle_ws_authorization_approved /
       handle_ws_authorization_denied / handle_ws_register_unbind
@@ -19,10 +21,12 @@ notify_register_callback（与 register.py 共用）。
 
 import json
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from platforms import get_im_adapter
 from utils.ws_protocol import ws_send_text
+
+from .utils import TOAST_ERROR
 
 logger = logging.getLogger(__name__)
 
@@ -350,6 +354,89 @@ def _build_register_status_card(
             }
         }
     }
+
+
+def handle_card_action_register(value: dict) -> Tuple[bool, Dict[str, Any]]:
+    """处理注册授权卡片的按钮回调
+
+    Args:
+        value: 按钮的 value 数据
+            - action: approve_register/deny_register/unbind_register
+            - mode: "ws" 表示 WebSocket 模式，否则为 HTTP 模式
+            - callback_url: Callback 后端 URL（HTTP 模式）
+            - owner_id: 飞书用户 ID
+            - request_ip: 注册来源 IP（仅 approve_register 需要）
+            - request_id: 注册请求 ID（WS 模式需要）
+            - session_mode: 会话模式 message/thread/group（仅 approve_register 需要）
+            - default_agent: 默认 agent 类型（仅 approve_register 需要）
+            - claude_commands: 可用的 Claude 命令列表（仅 approve_register 需要）
+            - codex_commands: 可用的 Codex 命令列表（仅 approve_register 需要）
+            - default_chat_dir: 默认聊天目录（仅 approve_register 需要）
+            - default_chat_follow_thread: 默认聊天目录是否跟随全局话题模式（仅 approve_register 需要）
+            - group_name_prefix: 群聊名称前缀（仅 approve_register 需要）
+            - group_dissolve_days: 群聊自动解散天数（仅 approve_register 需要）
+            - group_prefix_chat_id: 群聊 prompt 前缀是否含群 ID（仅 approve_register 需要）
+            - group_allow_cowork: 群聊协作者模式（仅 approve_register 需要）
+
+    Returns:
+        (handled, response) - response 包含 toast 和可选的 card 更新
+    """
+    from handlers.register import extract_binding_params
+
+    action = value.get('action', '')
+    mode = value.get('mode', 'http')  # 默认 HTTP 模式
+    callback_url = value.get('callback_url', '')
+    owner_id = value.get('owner_id', '')
+    request_ip = value.get('request_ip', '')
+    request_id = value.get('request_id', '')
+    binding_params = extract_binding_params(value)
+
+    # WebSocket 模式
+    if mode == 'ws':
+        if action == 'approve_register':
+            logger.info("[feishu] WS registration approved: owner_id=%s", owner_id)
+            return True, handle_ws_authorization_approved(
+                owner_id, request_ip, request_id,
+                binding_params=binding_params
+            )
+        elif action == 'deny_register':
+            logger.info("[feishu] WS registration denied: owner_id=%s, request_id=%s", owner_id, request_id)
+            return True, handle_ws_authorization_denied(owner_id, request_id)
+        elif action == 'unbind_register':
+            logger.info("[feishu] WS registration unbound: owner_id=%s", owner_id)
+            return True, handle_ws_register_unbind(owner_id)
+        else:
+            logger.warning("[feishu] Unknown WS register action: %s", action)
+            return True, {
+                'toast': {
+                    'type': TOAST_ERROR,
+                    'content': '未知的操作'
+                }
+            }
+
+    # HTTP 模式
+    if action == 'approve_register':
+        logger.info("[feishu] Registration approved: owner_id=%s, callback_url=%s, session_mode=%s", owner_id, callback_url, binding_params.get('session_mode'))
+        return True, handle_authorization_decision(
+            callback_url, owner_id, request_ip, approved=True,
+            binding_params=binding_params
+        )
+    elif action == 'deny_register':
+        logger.info("[feishu] Registration denied: owner_id=%s", owner_id)
+        return True, handle_authorization_decision(
+            callback_url, owner_id, request_ip, approved=False
+        )
+    elif action == 'unbind_register':
+        logger.info("[feishu] Registration unbound: owner_id=%s, callback_url=%s", owner_id, callback_url)
+        return True, handle_register_unbind(callback_url, owner_id)
+    else:
+        logger.warning("[feishu] Unknown register action: %s", action)
+        return True, {
+            'toast': {
+                'type': TOAST_ERROR,
+                'content': '未知的操作'
+            }
+        }
 
 
 def handle_authorization_decision(

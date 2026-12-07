@@ -331,6 +331,8 @@ FEISHU_OWNER_ID=ou_user_a  # 此实例的消息接收者（user_id 格式）
 
 **回调配置**：添加「卡片回传交互」（`card.action.trigger`）回调
 
+**可选事件**（三个需一并添加，没订到的变动不会有事件来删缓存）：「用户进群」（`im.chat.member.user.added_v1`）、「用户退群」（`im.chat.member.user.deleted_v1`）与「撤销拉用户进群」（`im.chat.member.user.withdrawn_v1`，拉人即入群时撤销等价于退群）。群会话模式靠群成员数判断是否要求 @机器人（多人群才要求）。订阅这些事件（需应用具备「获取群信息」`im:chat:readonly` 权限）后，成员变动即时失效缓存并后台重查，且成员数缓存延长为一天（取消订阅后需重启服务才会回到 60 秒）；不订阅则成员数缓存仅 60 秒，新进成员最长 60 秒内仍按旧人数过滤
+
 **订阅方式**：根据事件接收模式选择：
 - **longpoll 模式**：选择「WebSocket 长连接」方式，无需填写请求地址
 - **HTTP 回调模式**：选择「HTTP 回调」方式，请求地址填写 `CALLBACK_SERVER_URL` 的值

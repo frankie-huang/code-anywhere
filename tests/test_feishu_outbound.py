@@ -399,7 +399,7 @@ class TestDeploymentRouting(unittest.TestCase):
         fake.enabled = False
         adapter = FeishuAdapter()
         with mock.patch('config.IS_CALLBACK_BACKEND', False), \
-             mock.patch('handlers.feishu.group.get_im_adapter',
+             mock.patch('handlers.feishu.gateway.get_im_adapter',
                         return_value=adapter), \
              mock.patch.object(FeishuAdapter, 'get_owner_id', return_value=OWNER), \
              mock.patch('stores.binding_store.BindingStore') as bs, \

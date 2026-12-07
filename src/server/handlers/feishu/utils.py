@@ -3,7 +3,7 @@ Feishu Utils - 飞书处理器通用工具
 
 纯叶子模块，不 import 包内其他模块。提供：
 - 常量（Toast 类型、正则、白名单）
-- 全局状态（群成员缓存、消息日志器）
+- 全局状态（消息日志器）
 - 内容脱敏 / 路径截断
 - binding 查找、operator 验证
 
@@ -19,10 +19,7 @@ from typing import Any, Dict, List, Optional
 
 # setup_logging 由 main.py 启动时将 shared/ 加入 sys.path
 from logging_config import setup_logging
-from platforms import get_im_adapter
-from platforms.base import GroupCapable
 from platforms.models import IMEvent
-from utils.ttl_cache import TTLCache
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +43,6 @@ _COLLABORATOR_ALLOWED_COMMANDS = {'clear', 'stop', 'copy'}
 # 飞书消息事件日志（独立文件）
 _feishu_message_logger = None
 _feishu_message_logger_lock = threading.Lock()
-
-# 群成员数缓存：用于多人群 @bot 过滤判断（TTL 60 秒）
-_group_member_cache = TTLCache(ttl=60, max_size=500, name='group_member')
 
 
 # =========================================================================
@@ -145,29 +139,8 @@ def _log_message_event(event: IMEvent) -> None:
 
 
 # =========================================================================
-# 群聊 / 话题判断
+# 话题判断
 # =========================================================================
-
-def _is_multi_person_group(chat_id: str) -> bool:
-    """判断群聊是否为多人群（成员数 > 2）
-
-    用于 @bot 过滤：单人群（owner + bot）不需要 @bot，多人群需要 @bot。
-    内部缓存成员数 60 秒（_group_member_cache），减少 API 调用。
-    API 失败时安全降级为 True（要求 @bot），不缓存。
-    """
-    cached = _group_member_cache.get(chat_id)
-    if cached is None:
-        adapter = get_im_adapter()
-        cached = adapter.chat_member_count(chat_id) if isinstance(adapter, GroupCapable) else None
-        if cached is None:
-            logger.warning("[feishu] Failed to get member count for %s, defaulting to multi-person", chat_id)
-            return True
-        _group_member_cache.put(chat_id, cached)
-        logger.debug("[feishu] Group %s member_count=%d", chat_id, cached)
-
-    # 成员数不含 bot；单人群 = 1 个用户 + bot，多人群 = 2+ 个用户
-    return cached > 1
-
 
 def _should_reply_in_thread(binding: Dict[str, Any], project_dir: str) -> bool:
     """判断是否应该回复到话题

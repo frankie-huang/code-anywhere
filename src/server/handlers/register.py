@@ -49,7 +49,7 @@ def extract_binding_params(data: Dict[str, Any]) -> Dict[str, Any]:
     """从请求/卡片回调数据中提取 per-user 配置参数
 
     统一入口，供 handle_register_request（HTTP 注册）、ws_handler（WS 隧道注册）
-    和 feishu.group（授权卡片回调）复用。
+    和 feishu.authorization（授权卡片回调）复用。
     新增/删除 per-user 配置字段时只需修改此处和 binding_store.upsert()。
 
     Args:

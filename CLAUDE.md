@@ -404,7 +404,9 @@ def foo(name: str, count: int = 0) -> bool:  # 内联注解
 | `stat` 获取大小 | `stat -c%s` | `stat -f%z` | `stat -c%s ... 2>/dev/null \|\| stat -f%z ...` |
 | `sed -i` | `sed -i 's/...//'` | `sed -i '' 's/...//'` | 避免使用，或创建临时文件 |
 | `grep -P` | 支持 | 不支持 | 使用 `grep -E` 或 awk/sed |
+| sed GNU 扩展语法（如 `-e :a -e '/^\n*$/{$d;N;ba}'`：跳转命令 `b` 的标签名后紧跟块闭合 `}`，合起来 `ba}`——POSIX 只保证换行结束标签名） | GNU sed 支持；Alpine busybox sed 报 `unterminated {` 且输出为空 | BSD sed 同样报 `unterminated {`（13.7 实测） | 纯 awk 替代，不依赖 sed 方言 |
 | `/proc/` 路径 | 可用 | 不存在 | 使用 `uuidgen` 替代 `/proc/sys/kernel/random/uuid` |
+| 按 pid 查进程信息（`ps -p <pid> -o command=` 取命令行、`ps -o ppid= -p <pid>` 取父进程） | procps 支持；busybox 的 `ps` 无 `-p` 选项，`-o` 也无 `command` 字段（报错被吞后恒为空） | BSD ps 支持 | 读 `/proc/<pid>/` 下的 `cmdline` / `stat`；无 `/proc` 或不可读时回退 `ps`（`_pid_owned_by_project` 对已不存在的 pid 直接判未运行、不回退；见 `start-server.sh` 的 `_pid_owned_by_project`、`permission.sh` 的 `get_ppid`） |
 | 包管理器 | apt/yum | brew | install.sh 中同时支持 |
 
 **原则**：修改 Shell 脚本时，始终考虑两种系统的兼容性。

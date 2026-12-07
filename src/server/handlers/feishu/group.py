@@ -1,125 +1,76 @@
 """
-群聊管理与网关侧接口
+群聊管理与群成员数
 
 包含：
-    - handle_card_action_register: 注册卡片回调处理
     - create_group_chat_and_record: 创建群聊并记录
     - handle_create_group: HTTP 创建群聊端点
-    - handle_send_message: HTTP 发送消息端点
-    - handle_add_typing / handle_remove_typing: HTTP 标记与撤销
-      「处理中」端点
+    - get_group_member_count / invalidate_group_member_cache /
+      mark_member_event_subscribed: 群成员数缓存及其 TTL 策略（飞书应用
+      订阅了成员变动事件则缓存一天、否则 60 秒，详见下方缓存定义处注释）
     - _send_groups_card: 群聊列表卡片
 """
 
-import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from platforms import get_im_adapter
 from platforms.base import GroupCapable
+from utils.ttl_cache import TTLCache
 
-from .utils import (
-    TOAST_ERROR,
-    _should_reply_in_thread,
-    _get_last_message_id_from_callback,
-    _set_last_message_id_to_callback,
-)
 from .message import (
     _send_notice_message,
-)
-from .card_action import (
-    _extract_request_id_from_card,
 )
 
 logger = logging.getLogger(__name__)
 
+# 群成员数缓存：用于多人群 @bot 过滤判断。TTL 按飞书应用是否订阅了
+# 成员事件区分（见下方 _member_event_subscribed）：未订阅 60s，已订阅一天
+_group_member_cache = TTLCache(ttl=60, max_size=1000, name='feishu_group_member')
 
-def handle_card_action_register(value: dict) -> Tuple[bool, dict]:
-    """处理注册授权卡片的按钮回调
+# 应用已订阅成员事件时的条目 TTL（秒）
+_MEMBER_EVENT_SUBSCRIBED_TTL = 86400
 
-    Args:
-        value: 按钮的 value 数据
-            - action: approve_register/deny_register/unbind_register
-            - mode: "ws" 表示 WebSocket 模式，否则为 HTTP 模式
-            - callback_url: Callback 后端 URL（HTTP 模式）
-            - owner_id: 飞书用户 ID
-            - request_ip: 注册来源 IP（仅 approve_register 需要）
-            - request_id: 注册请求 ID（WS 模式需要）
-            - session_mode: 会话模式 message/thread/group（仅 approve_register 需要）
-            - default_agent: 默认 agent 类型（仅 approve_register 需要）
-            - claude_commands: 可用的 Claude 命令列表（仅 approve_register 需要）
-            - codex_commands: 可用的 Codex 命令列表（仅 approve_register 需要）
-            - default_chat_dir: 默认聊天目录（仅 approve_register 需要）
-            - default_chat_follow_thread: 默认聊天目录是否跟随全局话题模式（仅 approve_register 需要）
-            - group_name_prefix: 群聊名称前缀（仅 approve_register 需要）
-            - group_dissolve_days: 群聊自动解散天数（仅 approve_register 需要）
-            - group_prefix_chat_id: 群聊 prompt 前缀是否含群 ID（仅 approve_register 需要）
-            - group_allow_cowork: 群聊协作者模式（仅 approve_register 需要）
+# 收到过成员事件即为 True：平台只在应用订阅时才推送，一次即可判定。
+# 进群 / 退群 / 撤销三个事件必须都订——没订到的那种变动不会有事件来删
+# 缓存，旧人数会留一整天。重启后到首次事件前按未订阅处理
+_member_event_subscribed = False
 
-    Returns:
-        (handled, response) - response 包含 toast 和可选的 card 更新
+
+def mark_member_event_subscribed() -> None:
+    """标记飞书应用已订阅成员事件（任一成员事件到达时调用），后续缓存写入用长 TTL"""
+    global _member_event_subscribed
+    _member_event_subscribed = True
+
+
+def get_group_member_count(chat_id: str) -> Optional[int]:
+    """群成员数（不含 bot）；缓存未命中则查询并写入（TTL 见上方缓存注释）
+
+    查询失败返回 None 且不缓存，交由调用方决定降级方向（消息过滤场景按
+    多人群处理、要求 @bot）。原语抛异常也归为 None：消息路径要能走到
+    降级分支，后台回填线程同样靠这里兜住（否则异常走 threading.excepthook
+    不进项目日志）。
     """
-    from handlers.register import extract_binding_params
-    from .authorization import (handle_authorization_decision, handle_register_unbind,
-                                handle_ws_authorization_approved, handle_ws_authorization_denied,
-                                handle_ws_register_unbind)
+    cached = _group_member_cache.get(chat_id)
+    if cached is None:
+        adapter = get_im_adapter()
+        try:
+            cached = adapter.chat_member_count(chat_id) if isinstance(adapter, GroupCapable) else None
+        except Exception:
+            logger.exception("[feishu] get_group_member_count(%s) failed", chat_id)
+            return None
+        if cached is None:
+            return None
+        ttl = _MEMBER_EVENT_SUBSCRIBED_TTL if _member_event_subscribed else None
+        _group_member_cache.put(chat_id, cached, ttl=ttl)
+        logger.debug("[feishu] Group %s member_count=%d", chat_id, cached)
+    return cached
 
-    action = value.get('action', '')
-    mode = value.get('mode', 'http')  # 默认 HTTP 模式
-    callback_url = value.get('callback_url', '')
-    owner_id = value.get('owner_id', '')
-    request_ip = value.get('request_ip', '')
-    request_id = value.get('request_id', '')
-    binding_params = extract_binding_params(value)
 
-    # WebSocket 模式
-    if mode == 'ws':
-        if action == 'approve_register':
-            logger.info("[feishu] WS registration approved: owner_id=%s", owner_id)
-            return True, handle_ws_authorization_approved(
-                owner_id, request_ip, request_id,
-                binding_params=binding_params
-            )
-        elif action == 'deny_register':
-            logger.info("[feishu] WS registration denied: owner_id=%s, request_id=%s", owner_id, request_id)
-            return True, handle_ws_authorization_denied(owner_id, request_id)
-        elif action == 'unbind_register':
-            logger.info("[feishu] WS registration unbound: owner_id=%s", owner_id)
-            return True, handle_ws_register_unbind(owner_id)
-        else:
-            logger.warning("[feishu] Unknown WS register action: %s", action)
-            return True, {
-                'toast': {
-                    'type': TOAST_ERROR,
-                    'content': '未知的操作'
-                }
-            }
-
-    # HTTP 模式
-    if action == 'approve_register':
-        logger.info("[feishu] Registration approved: owner_id=%s, callback_url=%s, session_mode=%s", owner_id, callback_url, binding_params.get('session_mode'))
-        return True, handle_authorization_decision(
-            callback_url, owner_id, request_ip, approved=True,
-            binding_params=binding_params
-        )
-    elif action == 'deny_register':
-        logger.info("[feishu] Registration denied: owner_id=%s", owner_id)
-        return True, handle_authorization_decision(
-            callback_url, owner_id, request_ip, approved=False
-        )
-    elif action == 'unbind_register':
-        logger.info("[feishu] Registration unbound: owner_id=%s, callback_url=%s", owner_id, callback_url)
-        return True, handle_register_unbind(callback_url, owner_id)
-    else:
-        logger.warning("[feishu] Unknown register action: %s", action)
-        return True, {
-            'toast': {
-                'type': TOAST_ERROR,
-                'content': '未知的操作'
-            }
-        }
+def invalidate_group_member_cache(chat_id: str) -> None:
+    """成员变动后失效该群的成员数缓存（内存操作，可在事件 ACK 前同步调用）"""
+    _group_member_cache.pop(chat_id, None)
 
 
 def create_group_chat_and_record(owner_id: str, session_id: str, project_dir: str,
@@ -236,249 +187,6 @@ def handle_create_group(binding: Dict[str, Any], data: dict) -> Tuple[bool, dict
         return True, {'success': False, 'error': result}
 
 
-def handle_send_message(binding: Dict[str, Any], data: dict) -> Tuple[bool, dict]:
-    """处理 /gw/feishu/send 请求，通过 OpenAPI 发送消息
-
-    Args:
-        binding: 绑定信息（由调用方鉴权后传入）
-        data: 请求 JSON 数据
-            - owner_id: 飞书用户 ID（必需，作为接收者或备用）
-            - msg_type: 消息类型 card/text/markdown/post（必需；card 亦接受
-                别名 interactive——兼容词表统一前的 Shell 层）
-            - content: 消息内容（必需）
-                - card: 卡片 dict
-                - text: 文本内容
-                - markdown: markdown 原文（构卡在 adapter）
-                - post: 富文本结构
-            - chat_id: 群聊 ID（可选，优先使用）
-            - receive_id_type: 接收者类型（可选，默认自动检测）
-            - session_id: 会话 ID（可选，用于继续会话）
-            - project_dir: 项目工作目录（可选，用于继续会话）
-            - reply_to_message_id: 要回复的消息 ID（可选，使用 reply API）
-            - add_typing: 发送成功后是否添加 Typing 表情（可选，默认 false）
-
-    Returns:
-        (handled, response): handled 始终为 True，response 包含结果
-
-    Note:
-        receive_id 优先级：chat_id 参数 > owner_id
-        当提供 reply_to_message_id 时，使用 reply API 发送消息到话题流
-    """
-    msg_type = data.get('msg_type')
-    content = data.get('content')
-    owner_id = data.get('owner_id', '')
-    chat_id = data.get('chat_id', '')
-
-    # 提取 session 相关参数
-    session_id = data.get('session_id', '')
-    project_dir = data.get('project_dir', '')
-    reply_to_message_id = data.get('reply_to_message_id', '') or ''
-    add_typing = data.get('add_typing', False)
-
-    if not msg_type:
-        logger.warning("[feishu] /gw/feishu/send: missing msg_type")
-        return True, {'success': False, 'error': 'Missing msg_type'}
-
-    if not owner_id:
-        logger.warning("[feishu] /gw/feishu/send: missing owner_id")
-        return True, {'success': False, 'error': 'Missing owner_id'}
-
-    # 确定 receive_id 和 receive_id_type：chat_id > owner_id；
-    # owner_id 的类型未显式指定时留空，由平台 API 层按 ID 前缀自动检测
-    if chat_id:
-        receive_id = chat_id
-        receive_id_type = 'chat_id'
-    else:
-        receive_id = owner_id
-        receive_id_type = data.get('receive_id_type', '')
-
-    adapter = get_im_adapter()
-    # 服务不可用时各分支必失败：早退，免去「卡片失败降级文本」的无效重试
-    if not adapter.service_ready():
-        logger.warning("[feishu] /gw/feishu/send: service not enabled")
-        return True, {'success': False, 'error': 'Feishu API service not enabled'}
-
-    reply_in_thread = _should_reply_in_thread(binding, project_dir)
-
-    # reply_to 归属校验：嵌套 agent（如在 Claude 会话里跑 codex exec）继承父进程
-    # 的 CODE_ANYWHERE_MESSAGE_ID，reply_to 指向父会话消息，而 reply API 按
-    # message_id 定位落点，直接发送会串群。反查归属 session 与本次请求不一致
-    # 即判定继承脏值，改用 callback 侧 last_message_id 作为锚点（与终端发起的
-    # Shell fallback 同源），保持链式回复；查不到则置空兜底普通发送。归属
-    # 查不到映射时不拦，维持 reply 失败降级的既有兼容行为
-    if reply_to_message_id and session_id:
-        from stores.message_session_store import MessageSessionStore
-        msg_store = MessageSessionStore.get_instance()
-        if msg_store:
-            owner_session = msg_store.get(reply_to_message_id) or {}
-            owner_session_id = owner_session.get('session_id', '')
-            if owner_session_id and owner_session_id != session_id:
-                fallback_id = _get_last_message_id_from_callback(binding, session_id)
-                logger.warning(
-                    "[feishu] /gw/feishu/send: reply_to %s belongs to session %s, "
-                    "not %s (inherited from parent process?), fallback to %s",
-                    reply_to_message_id, owner_session_id, session_id,
-                    fallback_id or '<none, drop reply_to>')
-                reply_to_message_id = fallback_id
-
-    # 尝试清除 reply_to 消息上的 Typing 表情（新建/继续会话的 processing 阶段可能添加了该表情）
-    # 多数场景下消息上并无此表情，底层 remove_reaction 查询到空列表后会直接返回，无副作用
-    if reply_to_message_id:
-        adapter.remove_typing(message_id=reply_to_message_id)
-
-    success = False
-    result = ''   # 失败时为错误串，成功时为分片 id 列表（base 契约）
-
-    if msg_type in ('card', 'interactive'):
-        # interactive 是飞书 API 的 msg_type 名；本仓 Shell 已改发 card，
-        # 别名只兜分离部署下尚未升级 callback 端的旧 feishu.sh（单机两端
-        # 同一份 checkout，不存在此组合）——callback 端全部升级后可删
-        # content 直接是 card 对象
-        if not content:
-            logger.warning("[feishu] /gw/feishu/send: missing card content")
-            return True, {'success': False, 'error': 'Missing card content'}
-        if not isinstance(content, dict):
-            return True, {'success': False, 'error': 'card content must be dict'}
-
-        success, result = adapter.send_message(
-            'card', content, receive_id, reply_to_message_id,
-            receive_id_type=receive_id_type, in_thread=reply_in_thread)
-
-        # 仅在卡片实际发送成功后缓存，避免降级为文本消息时误缓存卡片
-        # Best-effort 预筛选：通过字符串匹配快速跳过不含回调按钮的通知类卡片
-        # 可能误匹配文本中恰好包含 "request_id" 的卡片，但只会多缓存，不影响正确性
-        if success:
-            # 发送时 adapter 已序列化过；缓存需要串形态，此处再 dump 一次，有意为之
-            card_json = json.dumps(content, ensure_ascii=False)
-            if '"request_id"' in card_json:
-                cached_request_id = _extract_request_id_from_card(content)
-                if cached_request_id:
-                    from services.card_cache import CardCache
-                    cache = CardCache.get_instance()
-                    if cache:
-                        cache.set(cached_request_id, card_json)
-                        logger.debug("[feishu] Cached card for request_id=%s",
-                                     cached_request_id)
-        else:
-            # 卡片发送失败，降级发送文本错误提示
-            error_msg = result
-            logger.warning(f"[feishu] /gw/feishu/send: send_card failed: {error_msg}, fallback to text")
-            fallback_text = f"\u26a0\ufe0f 卡片消息发送失败: {error_msg}"
-            success, result = adapter.send_message(
-                'text', fallback_text, receive_id, reply_to_message_id,
-                receive_id_type=receive_id_type, in_thread=reply_in_thread)
-
-    elif msg_type == 'text':
-        text = content if isinstance(content, str) else (
-            content.get('text', '') if isinstance(content, dict) else '')
-        if not text:
-            logger.warning("[feishu] /gw/feishu/send: missing text content")
-            return True, {'success': False, 'error': 'Missing text content'}
-
-        success, result = adapter.send_message(
-            'text', text, receive_id, reply_to_message_id,
-            receive_id_type=receive_id_type, in_thread=reply_in_thread)
-
-    elif msg_type == 'markdown':
-        # markdown 文本：构卡下沉在 adapter.send_message 的 markdown 分支
-        if not content or not isinstance(content, str):
-            logger.warning("[feishu] /gw/feishu/send: missing markdown content")
-            return True, {'success': False, 'error': 'Missing markdown content'}
-
-        success, result = adapter.send_message(
-            'markdown', content, receive_id, reply_to_message_id,
-            receive_id_type=receive_id_type, in_thread=reply_in_thread)
-
-    elif msg_type == 'post':
-        # 富文本消息：content 应为 {"zh_cn": {"title": "...", "content": [[...]]}}
-        if not content or not isinstance(content, dict):
-            logger.warning("[feishu] /gw/feishu/send: missing post content")
-            return True, {'success': False, 'error': 'Missing post content'}
-
-        success, result = adapter.send_message(
-            'post', content, receive_id, reply_to_message_id,
-            receive_id_type=receive_id_type, in_thread=reply_in_thread)
-
-    else:
-        logger.warning(f"[feishu] /gw/feishu/send: unsupported msg_type: {msg_type}")
-        return True, {'success': False, 'error': f'Unsupported msg_type: {msg_type}'}
-
-    if not success:
-        logger.error(f"[feishu] /gw/feishu/send: failed, error={result}")
-        return True, {'success': False, 'error': result}
-
-    sent_message_id = result[-1]   # 取末片为代表
-
-    logger.info(f"[feishu] /gw/feishu/send: message sent to {receive_id} ({receive_id_type or 'auto'}), "
-                f"id={sent_message_id}, reply_to={reply_to_message_id}")
-
-    # 按需添加 Typing 表情（调用方通过 add_typing=true 指定）
-    if add_typing and sent_message_id:
-        adapter.add_typing(message_id=sent_message_id)
-
-    # 保存到本地 MessageSessionStore（飞书网关维护）
-    if sent_message_id and session_id and project_dir:
-        from stores.message_session_store import MessageSessionStore
-        msg_store = MessageSessionStore.get_instance()
-        if msg_store:
-            msg_store.save(sent_message_id, session_id, project_dir)
-
-    # 出站到群聊时刷新该群在 owner 名下的活跃时间（终端对话触发的 hook
-    # 通知也发到群，同样算活跃）
-    if receive_id_type == 'chat_id':
-        from stores.group_session_store import GroupSessionStore
-        gs_store = GroupSessionStore.get_instance()
-        if gs_store:
-            gs_store.touch(owner_id, receive_id)
-
-    # 通过 Callback 后端设置 last_message_id
-    if sent_message_id and session_id and project_dir and binding:
-        if binding.get('callback_url') and binding.get('auth_token'):
-            _set_last_message_id_to_callback(binding, session_id, sent_message_id)
-
-    return True, {'success': True, 'message_id': sent_message_id}
-
-
-def handle_remove_typing(binding: Dict[str, Any], data: dict) -> Tuple[bool, dict]:
-    """处理 /gw/feishu/remove-typing 请求，撤销消息上的「处理中」标记
-
-    Args:
-        binding: 绑定信息（由调用方鉴权后传入）
-        data: 请求 JSON 数据
-            - message_id: 消息 ID（必需）
-
-    Returns:
-        (handled, response): handled 始终为 True，response 包含结果
-    """
-    message_id = data.get('message_id', '') or ''
-    if not message_id:
-        return True, {'success': False, 'error': 'Missing message_id'}
-    ok, err = get_im_adapter().remove_typing(message_id=message_id)
-    if not ok:
-        return True, {'success': False, 'error': err}
-    return True, {'success': True}
-
-
-def handle_add_typing(binding: Dict[str, Any], data: dict) -> Tuple[bool, dict]:
-    """处理 /gw/feishu/add-typing 请求，给消息标记「处理中」
-
-    Args:
-        binding: 绑定信息（由调用方鉴权后传入）
-        data: 请求 JSON 数据
-            - message_id: 消息 ID（必需）
-
-    Returns:
-        (handled, response): handled 始终为 True，response 包含结果
-    """
-    message_id = data.get('message_id', '') or ''
-    if not message_id:
-        return True, {'success': False, 'error': 'Missing message_id'}
-    ok, err = get_im_adapter().add_typing(message_id=message_id)
-    if not ok:
-        return True, {'success': False, 'error': err}
-    return True, {'success': True}
-
-
 def _send_groups_card(binding: Dict[str, Any], chat_id: str, message_id: str) -> None:
     """构建并发送群聊列表卡片（数据全来自 gateway 本地 store，零 RPC）"""
     from stores.group_chat_store import GroupChatStore
@@ -577,4 +285,3 @@ def _send_groups_card(binding: Dict[str, Any], chat_id: str, message_id: str) ->
     if not success:
         logger.warning("[feishu] Failed to send groups list card, fallback to notice")
         _send_notice_message(chat_id, '\n'.join(md_parts), message_id)
-

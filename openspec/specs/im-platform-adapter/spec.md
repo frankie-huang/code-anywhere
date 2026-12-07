@@ -23,7 +23,8 @@ TBD - created by archiving change add-wechat-platform. Update Purpose after arch
 入站事件 SHALL 统一解析为 `IMEvent`，其 `kind` SHALL 取以下值之一：
 `message`（用户消息）、`card_action`（卡片交互）、`decision`（文本决策——无按钮
 平台的用户自由文本经平台语义解析为结构化决策动作）、`verification`（平台连接
-验证）。所有字段 SHALL 有安全默认值，未携带的键取默认值而非抛错。
+验证）、`chat_member`（群成员变动，仅携带 chat_id，业务层只用来刷新群成员数
+缓存）。所有字段 SHALL 有安全默认值，未携带的键取默认值而非抛错。
 
 #### Scenario: 文本决策事件
 

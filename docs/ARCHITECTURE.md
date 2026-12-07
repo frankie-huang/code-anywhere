@@ -147,9 +147,10 @@ src/
 │   │   ├── http_handler.py     #     HTTP 路由分发
 │   │   ├── callback.py         #     HTTP 路由处理（决策/会话/目录/通知配置等）
 │   │   ├── agent.py            #     会话操作 (/cb/agent/new, /continue)
-│   │   ├── feishu/             #     飞书事件处理（已拆分为包，12 文件）
+│   │   ├── feishu/             #     飞书事件处理（已拆分为包，13 文件）
 │   │   │   ├── __init__.py     #       事件路由门面 + _COMMANDS + re-export
-│   │   │   ├── authorization.py #      注册/换绑/解绑授权（卡片构建与结果处理）
+│   │   │   ├── gateway.py      #       网关出站端点（/gw/feishu/send、add-typing、remove-typing）
+│   │   │   ├── authorization.py #      注册/换绑/解绑授权（卡片构建、回调分发与结果处理）
 │   │   │   ├── utils.py        #       工具（binding/脱敏/agent 命令）
 │   │   │   ├── content.py      #       入站消息内容与 @提及 解析
 │   │   │   ├── forward.py      #       WS/HTTP 隧道转发
@@ -157,7 +158,7 @@ src/
 │   │   │   ├── card_session.py #       新会话表单卡片
 │   │   │   ├── card_action.py  #       卡片交互 + 状态更新
 │   │   │   ├── command.py      #       /new /reply /groups 等命令
-│   │   │   ├── group.py        #       群聊 CRUD + HTTP 端点
+│   │   │   ├── group.py        #       群聊 CRUD + 成员数缓存
 │   │   │   ├── mute.py         #       /mute /unmute
 │   │   │   └── notify.py       #       /notify
 │   │   ├── transcript.py       #     /copy 答复提取（读 transcript 路径）

@@ -24,7 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src', 'server'))
 sys.path.insert(0, os.path.join(ROOT, 'src', 'shared'))
 
-from handlers.feishu.group import handle_send_message  # noqa: E402
+from handlers.feishu.gateway import handle_send_message  # noqa: E402
 
 BINDING = {'owner_id': 'ou_owner', 'auth_token': 'tok'}
 SESSION = 'sess_child'
@@ -67,9 +67,9 @@ def _run(store_session_id, data, last_id=LATEST):
                     mock.MagicMock(return_value=store)), \
          mock.patch('platforms.feishu_api.FeishuAPIService.get_instance',
                     mock.MagicMock(return_value=fake_service)), \
-         mock.patch('handlers.feishu.group._get_last_message_id_from_callback',
+         mock.patch('handlers.feishu.gateway._get_last_message_id_from_callback',
                     mock.MagicMock(return_value=last_id)), \
-         mock.patch('handlers.feishu.group._should_reply_in_thread',
+         mock.patch('handlers.feishu.gateway._should_reply_in_thread',
                     mock.MagicMock(return_value=False)):
         result = handle_send_message(BINDING, data)
     return result, fake_service

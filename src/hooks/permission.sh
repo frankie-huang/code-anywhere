@@ -217,6 +217,39 @@ sys.exit(1)
 }
 
 # =============================================================================
+# 获取进程的父进程 PID（ppid）
+# =============================================================================
+# 功能：获取指定进程当前的父进程 PID，供延迟发送检测 hook 进程是否被 reparent
+# 用法：get_ppid <pid>
+# 输出：ppid；进程已退出或读取失败时输出空并返回 1（正常状况，不向 stderr 报错）
+#
+# Linux 读 /proc/<pid>/stat，无 /proc 的系统（macOS）降级 ps。
+# 不用 ps -o ppid= -p：busybox 的 ps 无 -p 选项，报错被吞后恒为空，
+# 该检测会静默失效
+# =============================================================================
+get_ppid() {
+    local pid="$1" content ppid
+    # 非数字 pid 按不存在处理：空串或 "." 会拼出系统级的 /proc/stat，解析出垃圾值
+    case "$pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ -r "/proc/$pid/stat" ]; then
+        # 2>/dev/null 须在前：进程在 -r 之后退出时，输入重定向失败的报错才不会被泄出。
+        # 读到文件尾（-d ''）而不是第一行：comm 可能含换行
+        read -r -d '' content 2>/dev/null < "/proc/$pid/stat"
+        # 记录形如 "pid (comm) state ppid ..."：去掉最后一个 ")" 及之前的部分
+        # （comm 可能含空格与括号），剩下 "state ppid ..."，第 2 个字段即 ppid
+        set -- ${content##*) }
+        ppid="${2:-}"
+    else
+        ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    fi
+    # 取不到返回 1，与 Shell 函数「返回值表示成功/失败」的约定一致
+    [ -n "$ppid" ] || return 1
+    printf '%s' "$ppid"
+}
+
+# =============================================================================
 # 延迟发送（带多种退出条件检测）
 #
 # 背景：
@@ -280,7 +313,7 @@ delay_with_decision_check() {
 
         # 检测 2：进程被 reparent（当前 PPID != 原始 PPID，说明父进程已退出）
         local current_ppid
-        current_ppid=$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')
+        current_ppid=$(get_ppid $$)
         if [ -n "$current_ppid" ] && [ "$current_ppid" != "$original_ppid" ]; then
             log "Process reparented ($original_ppid -> $current_ppid), parent exited"
             return 1
@@ -429,12 +462,8 @@ run_interactive_mode() {
         fi
 
         if [ "$RESPONSE_SUCCESS" = "true" ]; then
-            # 检查是否有 updated_input（AskUserQuestion 回答）
-            if [ -n "$RESPONSE_UPDATED_INPUT" ]; then
-                output_decision_with_updated_input "$RESPONSE_BEHAVIOR" "$RESPONSE_UPDATED_INPUT" "$RESPONSE_UPDATED_PERMISSIONS"
-            else
-                output_decision "$RESPONSE_BEHAVIOR" "$RESPONSE_MESSAGE" "$RESPONSE_INTERRUPT" "$RESPONSE_UPDATED_PERMISSIONS"
-            fi
+            # RESPONSE_UPDATED_INPUT 为空即不带 updatedInput
+            output_decision "$RESPONSE_BEHAVIOR" "$RESPONSE_MESSAGE" "$RESPONSE_INTERRUPT" "$RESPONSE_UPDATED_PERMISSIONS" "$RESPONSE_UPDATED_INPUT"
             vscode_proxy_activate "$PROJECT_DIR"
             exit $EXIT_HOOK_SUCCESS
         else
@@ -501,11 +530,8 @@ run_interactive_mode() {
             exit_plan_input=$(json_get_object "$INPUT" "tool_input")
             [ "$exit_plan_input" = "{}" ] && exit_plan_input=""
         fi
-        if [ -n "$exit_plan_input" ]; then
-            output_decision_with_updated_input "$RESPONSE_BEHAVIOR" "$exit_plan_input" "$RESPONSE_UPDATED_PERMISSIONS"
-        else
-            output_decision "$RESPONSE_BEHAVIOR" "$RESPONSE_MESSAGE" "$RESPONSE_INTERRUPT" "$RESPONSE_UPDATED_PERMISSIONS"
-        fi
+        # exit_plan_input 为空（非 ExitPlanMode / 提取失败）即不带 updatedInput
+        output_decision "$RESPONSE_BEHAVIOR" "$RESPONSE_MESSAGE" "$RESPONSE_INTERRUPT" "$RESPONSE_UPDATED_PERMISSIONS" "$exit_plan_input"
         vscode_proxy_activate "$PROJECT_DIR"
     else
         log "Callback service returned error, falling back to terminal (card already sent)"
@@ -551,13 +577,25 @@ run_fallback_mode() {
 # =============================================================================
 # 输出决策给 Agent CLI
 # =============================================================================
+# 参数:
+#   $1 - behavior              决策行为（allow/deny）
+#   $2 - message               拒绝原因（deny 时输出给 CLI）
+#   $3 - interrupt             deny 时是否中断会话（true/其他）
+#   $4 - updated_permissions   始终允许的规则 JSON 数组，可选，空则不带该字段
+#   $5 - updated_input         updatedInput JSON 字符串，可选：AskUserQuestion
+#                              回答透传 / ExitPlanMode allow 原样回显（规避
+#                              上游 #74256）
+# =============================================================================
 output_decision() {
     local behavior="$1"
     local message="$2"
     local interrupt="$3"
     local updated_permissions="${4:-}"
+    local updated_input="${5:-}"
 
-    log "Outputting decision: behavior=$behavior, message=$message, interrupt=$interrupt, agent=${AGENT_TYPE:-claude}"
+    local has_updated_input="no"
+    [ -n "$updated_input" ] && has_updated_input="yes"
+    log "Outputting decision: behavior=$behavior, message=$message, interrupt=$interrupt, has_updated_input=$has_updated_input, agent=${AGENT_TYPE:-claude}"
 
     if [ "${AGENT_TYPE:-}" = "codex" ]; then
         # Codex 格式：仅支持 behavior + message
@@ -591,55 +629,22 @@ print(json.dumps(data, ensure_ascii=False))
             printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"%s"}}}\n' "$codex_behavior"
         fi
     else
-        # Claude 格式：支持 behavior + message + interrupt + updatedPermissions
-        local decision_json
-        if [ "$behavior" = "allow" ] && [ -n "$updated_permissions" ]; then
-            # 始终允许：将权限规则建议返回给 Claude CLI，由其自行持久化
-            decision_json="{\"behavior\": \"allow\", \"updatedPermissions\": ${updated_permissions}}"
-        elif [ "$behavior" = "allow" ]; then
-            decision_json='{"behavior": "allow"}'
-        elif [ "$interrupt" = "true" ]; then
-            decision_json="{\"behavior\": \"deny\", \"message\": \"${message}\", \"interrupt\": true}"
+        # Claude 格式：decision 对象按字段累积拼接，有值才带。
+        # allow 只带 updatedInput / updatedPermissions（两者可共存；后者是
+        # 始终允许的规则建议，由 CLI 自行持久化），deny 只带 message / interrupt
+        local decision_json="{\"behavior\": \"$behavior\""
+        if [ "$behavior" = "allow" ]; then
+            [ -n "$updated_input" ] && decision_json+=", \"updatedInput\": $updated_input"
+            [ -n "$updated_permissions" ] && decision_json+=", \"updatedPermissions\": $updated_permissions"
         else
-            decision_json="{\"behavior\": \"deny\", \"message\": \"${message}\"}"
+            decision_json+=", \"message\": \"${message}\""
+            [ "$interrupt" = "true" ] && decision_json+=", \"interrupt\": true"
         fi
+        decision_json+="}"
         printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":%s}}\n' "$decision_json"
     fi
 
     log "Decision output complete"
-}
-
-# =============================================================================
-# 输出带 updatedInput 的决策给 Agent CLI
-# （AskUserQuestion 回答透传；ExitPlanMode allow 原样回显规避上游 #74256）
-# =============================================================================
-# 参数:
-#   $1 - behavior              决策行为（allow/deny）
-#   $2 - updated_input         updatedInput JSON 字符串
-#   $3 - updated_permissions   始终允许的规则 JSON 数组，可选，空则不带该字段
-# =============================================================================
-output_decision_with_updated_input() {
-    local behavior="$1"
-    local updated_input="$2"
-    local updated_permissions="${3:-}"
-
-    log "Outputting decision with updatedInput: behavior=$behavior, agent=${AGENT_TYPE:-claude}"
-
-    # Codex 不支持 updatedInput，丢弃后仅剩 behavior 可转交，走普通输出；
-    # updatedPermissions 亦 fail closed，一并丢弃
-    if [ "${AGENT_TYPE:-}" = "codex" ]; then
-        output_decision "$behavior"
-        return
-    fi
-
-    # Claude：updatedInput 必须在 decision 对象内部（Claude Code 文档要求）；
-    # 「始终允许」的 updatedPermissions 可与 updatedInput 共存，须一并输出，
-    # 否则 CLI 收不到待持久化的规则（与 output_decision 的始终允许分支同
-    # 语义；MCP 桥以字典补字段天然保留）
-    local perm_json=""
-    [ -n "$updated_permissions" ] && perm_json=", \"updatedPermissions\": $updated_permissions"
-    local decision_json="{\"behavior\": \"$behavior\", \"updatedInput\": $updated_input$perm_json}"
-    printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":%s}}\n' "$decision_json"
 }
 
 # =============================================================================
