@@ -46,8 +46,15 @@ code-anywhere/
 ├── .env.example                # 环境变量模板
 ├── src/                        # 源代码目录
 │   ├── hook-router.sh          # Hook 统一入口（配置到 Claude/Codex）
-│   ├── start-server.sh         # 回调服务启动脚本
-│   ├── setup_init.py           # init 交互式初始化（setup.sh init 调用）
+│   ├── setup/                  # 安装 / 服务管理脚本
+│   │   ├── start-server.sh     # 回调服务启停脚本
+│   │   ├── setup_common.py     # 安装 / 卸载 / 检查共用组件（终端交互 / Hook 配置 / 服务管理）
+│   │   ├── setup_deps.py       # 依赖检测（DependencyChecker）
+│   │   ├── setup_env.py        # .env 读写（EnvManager）
+│   │   ├── setup_platform.py   # IM 平台特有配置的策略类（飞书 / 微信）
+│   │   ├── setup_init.py       # init 交互式初始化（setup.sh init 调用）
+│   │   ├── setup_check.py      # check 只读环境检查（setup.sh check 调用）
+│   │   └── setup_uninstall.py  # uninstall 交互式卸载（setup.sh uninstall 调用）
 │   ├── hooks/                  # Hook 事件处理脚本
 │   │   ├── user_prompt.sh      # 用户 Prompt 同步（UserPromptSubmit 事件）
 │   │   ├── permission.sh       # 权限请求处理（可交互）
@@ -87,6 +94,7 @@ code-anywhere/
 │   │   │   ├── wechat_ilink_client.py # iLink 协议纯工具集（HTTP 客户端/分片/去重/解析）
 │   │   │   ├── wechat_reply_quota.py # 微信回复配额影子计数（达上限提醒先行 + 入站重置）
 │   │   │   ├── wechat_login.py   # 微信扫码登录状态机（qrcode→轮询→bot_token）
+│   │   │   ├── qrcodegen.py    # QR Code 编码器（Nayuki qrcodegen 1.8.0 内嵌，仅 wechat_login 使用）
 │   │   │   └── __init__.py     # 工厂（按 IM_PLATFORM 实例化，默认 feishu）
 │   │   ├── services/           # 业务服务
 │   │   │   ├── request_manager.py   # 请求管理器
@@ -208,6 +216,8 @@ curl -fsSL https://raw.githubusercontent.com/frankie-huang/code-anywhere/main/se
 ./setup.sh restart    # 重启
 ./setup.sh status     # 状态
 ./setup.sh update     # 更新
+./setup.sh check      # 只读检查依赖与 Hook 超时配置
+./setup.sh uninstall  # 卸载：停服务、移除 hook，数据文件逐项询问
 ```
 
 > 详细说明请参考 [OpenAPI 模式部署文档](docs/deploy/DEPLOYMENT_OPENAPI.md) 的「一键安装」章节
@@ -238,16 +248,16 @@ vim .env
 
 | 组合 | 最小配置 | 说明 |
 |------|----------|------|
-| **OpenAPI 单机** | `FEISHU_APP_ID` + `FEISHU_APP_SECRET` + `FEISHU_OWNER_ID` | 飞书内响应 |
-| **OpenAPI 分离** | `GATEWAY_URL` | 多实例部署 |
-| **Webhook**（遗留） | `FEISHU_WEBHOOK_URL` | 已停止维护，不建议新部署 |
+| **OpenAPI 单机** | `FEISHU_SEND_MODE=openapi` + `FEISHU_APP_ID` + `FEISHU_APP_SECRET` + `FEISHU_OWNER_ID` | 飞书内响应 |
+| **OpenAPI 分离** | `FEISHU_SEND_MODE=openapi` + `GATEWAY_URL` | 多实例部署 |
+| **Webhook**（遗留） | `FEISHU_SEND_MODE=webhook` + `FEISHU_WEBHOOK_URL` | 已停止维护，不建议新部署 |
 
 > 详细的模式对比、架构设计和配置指南请参考 [部署模式架构文档](docs/deploy/DEPLOYMENT_MODES.md)
 
 #### 3. 启动回调服务
 
 ```bash
-./src/start-server.sh
+./setup.sh start
 ```
 
 > **注意**：脚本会自动从 `.env` 文件读取配置，无需手动 `source .env`。
@@ -376,7 +386,7 @@ Callback 通过 WebSocket 长连接主动接入网关，无需公网 IP，适合
 
 | 脚本 | 用途 | Hook 类型 |
 |------|------|-----------|
-| `setup.sh` | 一键安装、服务管理、更新 | - |
+| `setup.sh` | 一键安装、交互式初始化与卸载、服务管理、更新 | - |
 | `src/hook-router.sh` | Hook 统一入口（配置到 Agent CLI） | 所有 Hook 事件 |
 | `src/hooks/user_prompt.sh` | 用户 Prompt 同步到飞书 | UserPromptSubmit |
 | `src/hooks/permission.sh` | 权限请求处理（可交互） | PermissionRequest |
@@ -428,7 +438,8 @@ Callback 通过 WebSocket 长连接主动接入网关，无需公网 IP，适合
 | `wechat_dispatch.py` | 微信消息编排协调器——所有 iLink 消息的单点分发与流回收投递 |
 | `wechat_ilink_client.py` | iLink 协议纯工具集（HTTP 客户端 / 分片 / 去重 / 消息解析） |
 | `wechat_reply_quota.py` | 微信回复配额计数（达上限提前提醒，用户入站恢复满额） |
-| `wechat_login.py` | 微信扫码登录状态机（qrcode → 轮询 → bot_token，setup_init 与服务共用） |
+| `wechat_login.py` | 微信扫码登录状态机（qrcode → 轮询 → bot_token，仅 setup_platform 使用） |
+| `qrcodegen.py` | QR Code 编码器（Nayuki qrcodegen 1.8.0 内嵌，仅调整 Python 3.6 兼容所需的注解与导入；仅 wechat_login 使用） |
 | `__init__.py` | 工厂 `get_im_adapter()`（按 `IM_PLATFORM` 实例化，默认 feishu） |
 
 微信注册/换绑的产品行为（场景矩阵、时序规则、日志断言）见 [wechat_registration_behavior.md](docs/wechat_registration_behavior.md)；微信账号切换与解绑的操作步骤见[使用指南](#使用指南) FAQ。
@@ -534,7 +545,7 @@ VSCODE_SSH_PROXY_PORT=9527
 #### 1. 启动回调服务
 
 ```bash
-./src/start-server.sh
+./setup.sh start
 ```
 
 #### 2. 配置 Agent Hooks

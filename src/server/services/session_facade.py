@@ -1,19 +1,25 @@
 """SessionFacade — gateway 端 session 能力的统一门面
 
-归属端：飞书网关
-使用方：feishu.py
+归属端：网关（飞书 / 微信共用）
+使用方：handlers/feishu、handlers/wechat（set_last_message_id / list_muted）、
+        services/command_core、services/group_maintenance
 
 职责：
-    对 feishu.py 暴露一组语义化的 session 能力 API，内部隐藏几个子系统：
+    对网关侧 handler 暴露一组语义化的 session 能力 API，内部隐藏几个子系统：
       - 远端 callback（/cb/session/mute 等）——通过 services/callback_client.py 访问
       - 本地 MessageSessionStore —— parent_id 反查
 
-    设计上预期后续把 feishu.py 里其它 "session 相关" 的能力（group 反查、
+    设计上预期后续把 handler 里其它 "session 相关" 的能力（group 反查、
     ensure-chat 等）陆续搬到这里。当前已纳入：
       - resolve_from_message：按入站事件（platforms.models.IMEvent）解析归属 session
       - attach / clone / set_last_message_id / invalidate_chats：session 生命周期 RPC
       - mute / unmute：透传 callback 端的 session 级静音指令
       - mute_dir / unmute_dir：透传 callback 端的目录级静音指令
+
+    微信不经此门面定位会话：微信是文本消息，引用锚点后要靠记录里的
+    type / request_id 区分审批指令、问卷答案与续聊，wechat_adapter 的
+    _parse_message 在解析 IMEvent 时直接读 MessageSessionStore，把结果
+    填进 event.match_status / session_id / anchor_type 等字段。
 
 mute 状态说明：
     权威源与拦截点均在 callback 端（session_chat_store + hook 脚本的 get_chat_id）。
@@ -33,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 
 class SessionFacade:
-    """feishu.py 访问 session 能力的门面（类级单例 + 进程内缓存）"""
+    """网关侧 handler 访问 session 能力的门面（类级单例 + 进程内缓存）"""
 
     class RouteSource:
         """resolve_from_message 的 source 字段枚举值及常用判定"""
@@ -173,6 +179,7 @@ class SessionFacade:
                 logger.warning("[session-facade] MessageSessionStore not initialized; "
                                "cannot resolve parent_id=%s", parent_id)
                 return {'source': cls.RouteSource.PARENT_NOT_FOUND, **empty}
+            # get 命中即续期该锚点（话题根等持续被依赖的锚点不因闲置到期）
             mapping = msg_store.get(parent_id)
             if mapping and mapping.get('session_id'):
                 return {

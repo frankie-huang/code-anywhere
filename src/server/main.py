@@ -46,7 +46,7 @@ from config import (
     IS_CALLBACK_BACKEND
 )
 from handlers.http_handler import HttpRequestHandler
-from platforms import get_im_adapter
+from platforms import get_im_adapter, get_initialized_im_adapter
 from services.card_cache import CardCache
 from services.cooldown import CooldownStore
 from services.request_manager import RequestManager
@@ -204,11 +204,11 @@ def handle_socket_client(conn: socket.socket, addr):
             pass
 
 
-def run_socket_server():
+def run_socket_server() -> None:
     """运行 Unix Domain Socket 服务器
 
-    功能：
-        监听 Unix Socket，接受来自 permission.sh 的连接
+    在当前线程同步完成 bind / chmod / listen（路径不可用时启动即失败，不留半可用服务），
+    再启动独立 daemon 线程接受来自 permission.sh 的连接。
     """
     # 删除已存在的 socket 文件（避免 TOCTOU 竞态条件）
     try:
@@ -223,11 +223,16 @@ def run_socket_server():
 
     logger.info(f"Socket server listening on {SOCKET_PATH}")
 
-    while True:
-        conn, addr = server.accept()
-        thread = threading.Thread(target=handle_socket_client, args=(conn, addr))
-        thread.daemon = True
-        thread.start()
+    def _accept_loop():
+        while True:
+            conn, addr = server.accept()
+            thread = threading.Thread(target=handle_socket_client, args=(conn, addr))
+            thread.daemon = True
+            thread.start()
+
+    socket_thread = threading.Thread(target=_accept_loop)
+    socket_thread.daemon = True
+    socket_thread.start()
 
 
 def run_cleanup_thread():
@@ -285,7 +290,7 @@ def _cleanup_expired_data():
 
     | Store               | 文件名                     | 过期时间  | Lazy | 定期 | 说明                           |
     |---------------------|----------------------------|-----------|------|------|--------------------------------|
-    | MessageSessionStore | message_sessions.json      | 7 天      | ✅   | ✅   | 本函数清理                     |
+    | MessageSessionStore | message_sessions.json      | 30 天     | ✅   | ✅   | 本函数清理                     |
     | SessionChatStore    | session_chats.json         | 30 天     | ✅   | ✅   | 本函数清理                     |
     | DirectoryStore      | directories.json           | 30 天     | ✅   | ✅   | 本函数清理                     |
     | BindingStore        | bindings.json              | 无        | ❌   | ❌   | 需先实现自动续期机制           |
@@ -293,14 +298,14 @@ def _cleanup_expired_data():
     | WebSocketRegistry   | pending_connections        | 90s/10min | ✅   | ✅   | 中频清理（run_cleanup_thread） |
 
     本函数清理范围（低频，每 1 小时）：
-        - message_sessions.json (7天过期)
+        - message_sessions.json (30天过期)
         - session_chats.json (30天过期)
         - directories.json (30天过期 + 不存在目录)
     """
     # 清理 message_sessions
-    store = MessageSessionStore.get_instance()
-    if store:
-        expired_count = store.cleanup_expired()
+    msg_store = MessageSessionStore.get_instance()
+    if msg_store:
+        expired_count = msg_store.cleanup_expired()
         if expired_count > 0:
             logger.info(f"[cleanup] Cleaned {expired_count} expired message mappings")
 
@@ -443,11 +448,19 @@ def main():
     server = None
     try:
         server = _run_server()
+        # 必须在 _run_server() 全部初始化完成后才进入 serve_forever：
+        # start-server.sh 靠 /health 返回 200+PID 判定启动就绪
         server.serve_forever()
     except KeyboardInterrupt:
         logger.info("Shutting down...")
     finally:
         _graceful_shutdown(server)
+
+    # 走到这里说明是正常退出（SIGTERM / Ctrl-C），未捕获异常会在上方 finally 清理后继续抛出。
+    # 刷盘日志后直接 os._exit(0)：_graceful_shutdown 结束后，进程偶尔会卡在解释器收尾阶段
+    # （已无 Python 栈帧的 C 层代码）十几秒，导致 stop 等满 15s 被 kill -9
+    logging.shutdown()
+    os._exit(0)
 
 
 def _run_server():
@@ -481,6 +494,25 @@ def _run_server():
     else:
         logger.info(f"Request Timeout: {PERMISSION_REQUEST_TIMEOUT}s (default: {DEFAULT_PERMISSION_REQUEST_TIMEOUT}s)")
 
+    # 先绑定 HTTP 端口（fail-fast，仅 bind 不 listen）：端口被占用时在所有 store / IM
+    # 网络初始化前立刻退出，且初始化完成前不接收 TCP 连接，避免探针提前判就绪
+    server = ThreadedHTTPServer(('0.0.0.0', HTTP_PORT), HttpRequestHandler, bind_and_activate=False)
+    try:
+        server.server_bind()
+        _init_server_components()
+        # 开始 listen
+        server.server_activate()
+        logger.info(f"HTTP server listening on port {HTTP_PORT} (threading enabled)")
+        _start_background_services()
+    except BaseException:
+        server.server_close()
+        raise
+
+    return server
+
+
+def _init_server_components():
+    """初始化各 store、IM 适配器、Unix Socket 与清理线程"""
     # 检测/创建默认聊天目录
     if DEFAULT_CHAT_DIR:
         try:
@@ -510,9 +542,10 @@ def _run_server():
     runtime_dir = (os.environ.get('RUNTIME_DIR')
                    or os.path.join(project_root, 'runtime'))
 
-    # 初始化 MessageSessionStore（用于继续会话功能）
-    MessageSessionStore.initialize(runtime_dir)
-    logger.info(f"MessageSessionStore initialized with runtime_dir={runtime_dir}")
+    # 初始化 MessageSessionStore（用于继续会话功能），过期天数随 SESSION_EXPIRE_DAYS
+    from config import SESSION_EXPIRE_DAYS
+    MessageSessionStore.initialize(runtime_dir, expire_seconds=SESSION_EXPIRE_DAYS * 86400)
+    logger.info(f"MessageSessionStore initialized with runtime_dir={runtime_dir}, expire={SESSION_EXPIRE_DAYS}d")
 
     # 初始化 GroupSessionStore（群聊 chat_id → 活跃 session 的本地路由表）
     GroupSessionStore.initialize(runtime_dir)
@@ -544,7 +577,6 @@ def _run_server():
     logger.info(f"AuthTokenStore initialized with runtime_dir={runtime_dir}")
 
     # 初始化 SessionChatStore（callback 后端存储 session_id -> chat_id 映射）
-    from config import SESSION_EXPIRE_DAYS
     session_store = SessionChatStore.initialize(runtime_dir, expire_seconds=SESSION_EXPIRE_DAYS * 86400)
     logger.info(f"SessionChatStore initialized with runtime_dir={runtime_dir}, expire={SESSION_EXPIRE_DAYS}d")
     # 旧 session 都是 Claude 创建的（Codex 支持是新增的），固定补 'claude'
@@ -574,24 +606,20 @@ def _run_server():
     # 启动就暴露（fail-fast），而非等到首条事件才 500
     adapter.gateway_routes()
 
-    # 启动 Socket 服务器线程
-    socket_thread = threading.Thread(target=run_socket_server)
-    socket_thread.daemon = True
-    socket_thread.start()
+    # 启动 Socket 服务器（主线程同步完成 bind/listen，内部启动 daemon 线程处理连接）
+    run_socket_server()
 
     # 启动清理线程（内部启动独立的 daemon 线程）
     run_cleanup_thread()
 
-    # 启动 HTTP 服务器（使用 ThreadedHTTPServer 支持并发请求）
-    # 这样飞书回调请求和转发到 /cb/decision 的请求可以并发处理
-    server = ThreadedHTTPServer(('0.0.0.0', HTTP_PORT), HttpRequestHandler)
-    logger.info(f"HTTP server listening on port {HTTP_PORT} (threading enabled)")
 
+def _start_background_services():
+    """在 HTTP 端口进入 listen 后启动网关注册与遥测后台服务"""
     # 连接网关服务
     # - 分离部署：连接远程网关（GATEWAY_URL 由用户配置）
     # - 单机部署：连接本地网关（GATEWAY_URL 默认为 CALLBACK_SERVER_URL）
     # ws(s):// → WS 隧道模式；http(s):// → HTTP 回调模式
-    owner_id = adapter.get_owner_id()
+    owner_id = get_im_adapter().get_owner_id()
     if GATEWAY_URL and owner_id:
         logger.info("[main] Connecting to gateway at %s (mode=%s)", GATEWAY_URL, "separated" if IS_CALLBACK_BACKEND else "standalone")
         # 根据网关模式选择连接方式
@@ -636,8 +664,6 @@ def _run_server():
     else:
         logger.info("Telemetry service disabled")
 
-    return server
-
 
 def _notify_ws_connections():
     """通知入站 WS 连接服务即将关闭（网关侧；无连接时为 no-op）"""
@@ -676,11 +702,18 @@ def _stop_ws_tunnel_client():
     stop_ws_tunnel_client()
 
 
+def _shutdown_im_platform():
+    """关闭已初始化的 IM 平台运行时（尚未初始化时跳过，避免 shutdown 阶段反向触发加载）"""
+    adapter = get_initialized_im_adapter()
+    if adapter is not None:
+        adapter.shutdown_runtime()
+
+
 def _graceful_shutdown(server=None):
     """依次执行各项关闭动作
 
     每步独立 try：单步失败不影响后续步骤。
-    server 为 None 表示 HTTP 服务尚未创建（初始化途中收到信号）。
+    server 为 None 表示 HTTP server 尚未交由 main() 接管（初始化途中失败或收到信号）。
     """
     # 清理期间忽略后续 SIGTERM，避免中途被打断
     try:
@@ -691,7 +724,7 @@ def _graceful_shutdown(server=None):
     steps = [
         ('notify-ws-connections', _notify_ws_connections),
         ('ws-tunnel-client', _stop_ws_tunnel_client),
-        ('im-platform', lambda: get_im_adapter().shutdown_runtime()),
+        ('im-platform', _shutdown_im_platform),
     ]
     if server is not None:
         # 用 server_close 而非 shutdown：进入本函数时 serve_forever 要么未启动、

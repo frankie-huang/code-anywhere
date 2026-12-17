@@ -44,6 +44,17 @@ class TestParseVersion(unittest.TestCase):
     def test_non_numeric_prefix(self):
         self.assertIsNone(AgentVersionStore.parse_version('v2.1.268 (Claude Code)'))
 
+    def test_trailing_output_ignored(self):
+        """版本行之后另有输出（EXIT trap / 包装函数收尾）：首个命中即
+        版本行，后面的不参与——即便含版本号形态也不被取到"""
+        output = '2.1.268 (Claude Code)\n(node: 已切换到 v20.11.1)'
+        self.assertEqual(AgentVersionStore.parse_version(output), (2, 1, 268))
+
+    def test_multiline_no_match_returns_none(self):
+        """多行全无 x.y.z：None，调用方按无版本处理（保守回退 MCP 桥）"""
+        output = 'Now using node\nclaude: command not found'
+        self.assertIsNone(AgentVersionStore.parse_version(output))
+
 
 class TestAgentVersionStore(unittest.TestCase):
 
@@ -112,9 +123,40 @@ class TestProbeVersion(unittest.TestCase):
     @patch('stores.agent_version_store.subprocess.run')
     def test_probe_success_writes_store(self, mock_run):
         mock_run.return_value = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout='2.1.268 (Claude Code)')
+            args=[], returncode=0,
+            stdout=self.store.PROBE_MARK + '\n2.1.268 (Claude Code)')
         self.assertEqual(self.store.probe_version('claude'), (2, 1, 268))
         self.assertEqual(self.store.get_version('claude'), (2, 1, 268))
+
+    @patch('stores.agent_version_store.subprocess.run')
+    def test_probe_command_carries_mark(self, mock_run):
+        """探测命令以 echo 标记开头：CLI 输出与 rc 初始化输出有显式边界"""
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0,
+            stdout=self.store.PROBE_MARK + '\n2.1.268 (Claude Code)')
+        self.store.probe_version('claude')
+        # build_shell_cmd 会在命令串前拼 PATH export，标记须紧贴 CLI 命令；
+        # 只断言命令串尾部，不依赖 PATH 前缀是否存在
+        cmd = mock_run.call_args[0][0][-1]
+        self.assertTrue(cmd.endswith(
+            'echo ' + self.store.PROBE_MARK + '; claude --version'))
+
+    @patch('stores.agent_version_store.subprocess.run')
+    def test_rc_noise_before_mark_immune(self, mock_run):
+        """标记之前的 rc 噪声（含裸版本号）完全不参与解析——旧 CLI
+        不会被 node 20.11.1 顶成高版本而跳过 MCP 桥"""
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0,
+            stdout=('Now using node 20.11.1\npyenv: 3.11.6\n'
+                    + self.store.PROBE_MARK + '\n2.1.198 (Claude Code)'))
+        self.assertEqual(self.store.probe_version('claude'), (2, 1, 198))
+
+    @patch('stores.agent_version_store.subprocess.run')
+    def test_missing_mark_degrades_to_full_output(self, mock_run):
+        """标记缺失（rc 拦截了 echo）：退化为全输出解析，不比修复前差"""
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout='2.1.268 (Claude Code)')
+        self.assertEqual(self.store.probe_version('claude'), (2, 1, 268))
 
     @patch('stores.agent_version_store.subprocess.run')
     def test_probe_failure_keeps_old_value(self, mock_run):
@@ -132,6 +174,16 @@ class TestProbeVersion(unittest.TestCase):
             args=[], returncode=1, stdout='2.1.268 (Claude Code)')
         self.assertIsNone(self.store.probe_version('claude'))
         self.assertIsNone(self.store.get_version('claude'))
+
+    @patch('stores.agent_version_store.subprocess.run')
+    def test_probe_nonzero_return_with_mark_writes_nothing(self, mock_run):
+        """标记之后的版本输出也不因 returncode 非 0 被采纳，旧值保留"""
+        self.store.set_version('claude', (2, 1, 198))
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=1,
+            stdout=self.store.PROBE_MARK + '\n2.1.268 (Claude Code)')
+        self.assertIsNone(self.store.probe_version('claude'))
+        self.assertEqual(self.store.get_version('claude'), (2, 1, 198))
 
 
 class TestEnsureAndRefresh(unittest.TestCase):

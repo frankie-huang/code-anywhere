@@ -299,7 +299,7 @@ FEISHU_OWNER_ID=ou_user_a  # 此实例的消息接收者（user_id 格式）
 
 | 变量 | 必需 | 默认值 | 说明 |
 |------|:----:|:------:|------|
-| `FEISHU_SEND_MODE` | 否 | `webhook` | 发送模式（设为 `openapi`） |
+| `FEISHU_SEND_MODE` | **是** | 无（模板预置 `openapi`） | 发送模式（OpenAPI 部署须显式配 `openapi`） |
 | `FEISHU_APP_ID` | **网关** | - | 飞书应用 App ID（单机/网关必需，Callback 不需要） |
 | `FEISHU_APP_SECRET` | **网关** | - | 飞书应用 App Secret（单机/网关必需，Callback 不需要） |
 | `FEISHU_VERIFICATION_TOKEN` | 否 | - | 飞书验证 Token（HTTP 回调模式建议配置，longpoll 模式不需要） |
@@ -400,6 +400,8 @@ curl -fsSL https://raw.githubusercontent.com/frankie-huang/code-anywhere/main/se
 ./setup.sh restart    # 重启服务
 ./setup.sh status     # 查看状态
 ./setup.sh update     # 更新代码并重启
+./setup.sh check      # 只读检查依赖与 Hook 超时配置
+./setup.sh uninstall  # 卸载：停服务、移除 hook，数据文件逐项询问
 ```
 
 **参数说明**：
@@ -468,7 +470,7 @@ CALLBACK_SERVER_URL=http://your-server:8080
 # HTTP 回调模式：请求地址填 http://your-server:8080/feishu/event
 
 # 5. 启动服务
-./src/start-server.sh
+./setup.sh start
 
 # 6. 启动已配置的 Agent
 claude    # 或 codex（取决于 ENABLED_AGENTS 配置）
@@ -494,7 +496,7 @@ CALLBACK_SERVER_PORT=8080
 EOF
 
 # 启动网关
-./src/start-server.sh
+./setup.sh start
 ```
 
 #### Callback 服务部署
@@ -518,7 +520,7 @@ CALLBACK_SERVER_PORT=8081
 EOF
 
 # 启动服务
-./src/start-server.sh
+./setup.sh start
 ```
 
 **HTTP 回调模式（云服务器）**：
@@ -538,7 +540,7 @@ CALLBACK_SERVER_PORT=8081
 EOF
 
 # 启动服务
-./src/start-server.sh
+./setup.sh start
 ```
 
 ---

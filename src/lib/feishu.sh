@@ -673,7 +673,7 @@ build_permission_buttons() {
             "request_id=$request_id" \
             "owner_id=$owner_id"
     else
-        # Webhook 模式（默认）：使用 open_url 类型按钮
+        # Webhook 模式：使用 open_url 类型按钮
         render_card_template "buttons" \
             "callback_url=$callback_url" \
             "request_id=$request_id"
@@ -1400,7 +1400,7 @@ send_feishu_card() {
         error_msg=$(_send_feishu_card_http_endpoint "$card_json" "$target_url" "$http_options")
         result=$?
     else
-        # Webhook 模式（默认）
+        # Webhook 模式
         error_msg=$(_send_feishu_card_webhook "$card_json" "$webhook_url")
         result=$?
     fi
@@ -1629,7 +1629,7 @@ send_feishu_text() {
         log "Sending text message: ${message_text}"
         send_via_gw_endpoint "/gw/feishu/send" "$text_json" "$target_url" "openapi-text"
     else
-        # Webhook 模式（默认）
+        # Webhook 模式
         _send_via_webhook "$message_text" "$webhook_url" "webhook-text"
     fi
 }

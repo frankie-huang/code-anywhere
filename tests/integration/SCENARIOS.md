@@ -15,9 +15,13 @@ apt-get install python3 curl socat jq
 yum install python3 curl socat jq
 ```
 
-2. 配置飞书 Webhook：
+2. 配置飞书 Webhook（Webhook 用例需显式指定发送模式。注意 `get_config`
+   读取优先级为 `.env` > 环境变量，`export` 会被 `.env` 覆盖，请直接修改
+   项目根目录的 `.env`）：
 ```bash
-export FEISHU_WEBHOOK_URL="https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxx"
+# .env 中设置
+FEISHU_SEND_MODE=webhook
+FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxx
 ```
 
 3. 配置 Agent Hook（测试项目，以 Claude 为例）：
@@ -98,7 +102,7 @@ tail -20 log/hook/$(date +%Y-%m)/$(date +%Y-%m-%d).log
 
 1. 启动回调服务：
 ```bash
-./src/start-server.sh start
+./setup.sh start
 ```
 
 2. 验证服务运行：
@@ -159,10 +163,12 @@ tail -30 log/callback/$(date +%Y-%m)/$(date +%Y-%m-%d).log
 
 #### 测试步骤
 
-1. 设置默认超时（或确认使用默认值 300s）：
+1. 在 `.env` 中设置超时为 300s（服务端默认 600s；超时以 `.env` 为准，`export` 会被 `.env` 覆盖），重启服务：
 ```bash
-export PERMISSION_REQUEST_TIMEOUT=300
-./src/start-server.sh restart
+PERMISSION_REQUEST_TIMEOUT=300
+```
+```bash
+./setup.sh restart
 ```
 
 2. 触发一个权限请求
@@ -193,10 +199,12 @@ grep "Request.*resolved" log/callback/$(date +%Y-%m)/$(date +%Y-%m-%d).log
 
 #### 测试步骤
 
-1. 设置较短的超时用于测试（如 60 秒）：
+1. 在 `.env` 中设置较短的超时用于测试（如 60 秒），重启服务：
 ```bash
-export PERMISSION_REQUEST_TIMEOUT=60
-./src/start-server.sh restart
+PERMISSION_REQUEST_TIMEOUT=60
+```
+```bash
+./setup.sh restart
 ```
 
 2. 触发一个权限请求
@@ -267,11 +275,12 @@ grep PERMISSION_REQUEST_TIMEOUT .env
 
 #### 测试步骤
 
-1. 设置较大的服务端超时，并手动将 hook 超时设为较短值：
+1. 在 `.env` 中设置较大的服务端超时，重启服务后手动将 hook 超时设为较短值（如 30s，改 `settings.json` 中 hook 的 timeout）：
 ```bash
-export PERMISSION_REQUEST_TIMEOUT=300
-./src/start-server.sh restart
-# 手动修改 settings.json 中 hook timeout 为较短值（如 30s）
+PERMISSION_REQUEST_TIMEOUT=300
+```
+```bash
+./setup.sh restart
 ```
 
 2. 触发一个权限请求
@@ -442,7 +451,7 @@ grep -A 2 "Already resolved" log/callback/$(date +%Y-%m)/$(date +%Y-%m-%d).log
 
 2. 在用户未操作前，手动杀掉回调服务：
 ```bash
-./src/start-server.sh stop
+./setup.sh stop
 ```
 
 3. 尝试点击飞书按钮
@@ -470,9 +479,12 @@ tail -30 /tmp/socket-client-debug.log
 
 #### 测试步骤
 
-1. 设置无效的 Webhook URL：
+1. 在 `.env` 中设置无效的 Webhook URL（同时确保 `FEISHU_SEND_MODE=webhook`，
+   `.env` 优先于环境变量）：
 ```bash
-export FEISHU_WEBHOOK_URL="https://invalid-url.example.com/hook"
+# .env 中设置
+FEISHU_SEND_MODE=webhook
+FEISHU_WEBHOOK_URL=https://invalid-url.example.com/hook
 ```
 
 2. 启动回调服务
@@ -492,6 +504,8 @@ export FEISHU_WEBHOOK_URL="https://invalid-url.example.com/hook"
 # 查看脚本日志
 grep "Failed to send Feishu card" log/hook/$(date +%Y-%m)/$(date +%Y-%m-%d).log
 ```
+
+> 测试完成后请恢复 `.env` 中 `FEISHU_SEND_MODE` 与 `FEISHU_WEBHOOK_URL` 的原值并重启服务，避免后续用例在错误的发送模式下运行。
 
 ---
 

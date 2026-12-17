@@ -1,10 +1,10 @@
 #!/bin/bash
 # =============================================================================
-# src/start-server.sh - 启动/停止 code-anywhere 回调服务
+# src/setup/start-server.sh - 启动/停止 code-anywhere 回调服务
 #
 # 用法:
-#   ./src/start-server.sh [start|stop|restart|status|state]
-#   不带参数默认为 start
+#   日常经 ./setup.sh start|stop|restart|status|state 代理调用
+#   也可直接执行本脚本 [start|stop|restart|status|state]（不带参数默认 start）
 #
 # 功能:
 #   启动 HTTP + Socket 双协议服务器，处理飞书按钮回调请求
@@ -23,15 +23,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # PROJECT_ROOT / RUNTIME_DIR / LOG_DIR 由 core.sh 统一推导（readlink -f 物理路径），
 # 本脚本不自算：is_running 依赖命令行与 PROJECT_ROOT 同形态匹配，逻辑/物理两套
 # 形态并存时（symlink 路径调用）会误判服务未运行
-source "${SCRIPT_DIR}/lib/core.sh"
+source "${SCRIPT_DIR}/../lib/core.sh"
 
 SERVER_DIR="${PROJECT_ROOT}/src/server"
 STATE_FILE="${RUNTIME_DIR}/server.state"
 PID_FILE="${RUNTIME_DIR}/server.pid"  # 旧版兼容，仅读取迁移用
-
-# 确保目录存在（log/ 供 startup_error.log 重定向使用）
-mkdir -p "$LOG_DIR"
-mkdir -p "$RUNTIME_DIR"
 
 # =============================================================================
 # 状态持久化（内部方法：读写删统一封装，外部不直接操作 STATE_FILE / PID_FILE）
@@ -80,9 +76,9 @@ get_pid() {
 _pid_owned_by_project() {
     local pid="$1"
     local cmd
-    # 非数字 pid（旧 PID 文件残留等）按不存在处理，同时避免拼接出越界 /proc 路径
+    # 非数字 pid 按不存在处理：空串或 "." 会拼出越界的 /proc 路径（如内核启动参数 /proc/cmdline）
     case "$pid" in
-        *[!0-9]*) return 1 ;;
+        ''|*[!0-9]*) return 1 ;;
     esac
     if [ -r "/proc/$pid/cmdline" ]; then
         # /proc/<tid>/cmdline 同样可读且与主进程相同，pid 恰被复用为线程 TID 时会误认
@@ -174,7 +170,7 @@ validate_env_python_path() {
     if [ "$env_python_path" != "$PYTHON3" ]; then
         echo ""
         echo "Warning: PYTHON_PATH in .env ($env_python_path) differs from detected Python ($PYTHON3)"
-        echo "         To fix, manually edit .env or re-run ./setup.sh with configuration parameters"
+        echo "         To fix, manually edit $env_file or re-run \"$PROJECT_ROOT/setup.sh\" with configuration parameters"
         echo ""
         return 1
     fi
@@ -186,24 +182,55 @@ validate_env_python_path() {
 # 服务管理
 # =============================================================================
 
+# 探测服务是否就绪：/health 返回的 PID 与给定 PID 一致
+# 用法: _http_ready <pid> <port>
+# 就绪指 HTTP 已开始监听（权限 socket 的监听与各组件初始化都在此之前完成）；核对 PID
+#   是为了不把占用同一端口的别的进程当成自己启动的服务
+_http_ready() {
+    local resp
+    resp=$(curl -sf --noproxy '*' --max-time 1 "http://127.0.0.1:${2}/health" 2>/dev/null || true)
+    [ -n "$resp" ] && printf '%s' "$resp" | grep -Eq "\"pid\"[[:space:]]*:[[:space:]]*${1}([^0-9]|$)"
+}
+
 # 启动服务
 start_service() {
     if is_running; then
         local pid=$(get_pid)
-        echo "Service is already running (PID: $pid)"
-        return 0
+        # 已在运行的进程同样要过就绪检测：上次启动超时留下的进程可能还卡在初始化。
+        # 端口与 show_status 同源：state 缺失（只有旧版 PID 文件）时回退配置
+        local port
+        port=$(_state_read port 2>/dev/null)
+        [ -z "$port" ] && port=$(get_config "CALLBACK_SERVER_PORT" "8080")
+        if _http_ready "$pid" "$port"; then
+            echo "Service is already running (PID: $pid)"
+            return 0
+        fi
+        echo "Service is running but not ready (PID: $pid)."
+        echo "To restart it: \"$PROJECT_ROOT/setup.sh\" restart"
+        return 1
     fi
 
     echo "Starting code-anywhere Callback Server..."
 
+    # 目录只在启动时创建：stop / status / state 是只读操作，不留下空的 log/ 与 runtime/
+    # （log/ 供 startup_error.log 重定向使用）
+    mkdir -p "$LOG_DIR"
+    mkdir -p "$RUNTIME_DIR"
+
     # 验证 .env 中的 PYTHON_PATH（如果存在）
     validate_env_python_path
 
-    # 检查必需的配置
-    local webhook_url
-    webhook_url=$(get_config "FEISHU_WEBHOOK_URL" "")
-    if [ -z "$webhook_url" ]; then
-        echo "Warning: FEISHU_WEBHOOK_URL is not set. Notifications will be skipped."
+    # 检查必需的配置（仅飞书平台且非 openapi 模式需要 Webhook URL，
+    # 判断与 feishu.sh 发送分支同构；openapi 模式经网关发送）
+    local send_mode im_platform webhook_url
+    send_mode=$(get_config "FEISHU_SEND_MODE" "webhook")
+    im_platform=$(get_config "IM_PLATFORM" "feishu")
+    [ -z "$im_platform" ] && im_platform="feishu"   # 留空归为 feishu，与 im.sh 平台分发同构
+    if [ "$im_platform" = "feishu" ] && [ "$send_mode" != "openapi" ]; then
+        webhook_url=$(get_config "FEISHU_WEBHOOK_URL" "")
+        if [ -z "$webhook_url" ]; then
+            echo "Warning: FEISHU_WEBHOOK_URL is not set (send_mode=$send_mode). Notifications will be skipped."
+        fi
     fi
 
     # 后台启动服务：stdout 丢弃（由 Python 内部 FileHandler 直接写日志文件），stderr 捕获到错误文件
@@ -217,20 +244,19 @@ start_service() {
     # 写入状态（PID + 实际运行参数）
     local _port _socket_path
     _port=$(get_config "CALLBACK_SERVER_PORT" "8080")
+    [ -z "$_port" ] && _port="8080"
     _socket_path=$(get_config "PERMISSION_SOCKET_PATH" "/tmp/claude-permission.sock")
     _state_write "$pid" "$_port" "$_socket_path"
 
-    # 等待启动完成（每秒检查一次）
-    # 服务初始化约需 5 秒，成功后继续运行，失败则进程退出
-    local count=0
-    local min_stable_time=5  # 进程至少稳定运行 5 秒才算成功
-    local startup_timeout=$((min_stable_time + 2))  # 超时保护
+    # 等待服务就绪（每秒轮询一次，正常初始化 5–15 秒）；按实际耗时（SECONDS）计时，
+    # 避免 curl 的等待把轮询间隔拉长
+    local startup_timeout=25
+    local deadline=$((SECONDS + startup_timeout))
 
     echo -n "Waiting for service to start"
-    while [ $count -lt $startup_timeout ]; do
+    while [ $SECONDS -lt $deadline ]; do
         echo -n "."
         sleep 1
-        count=$((count + 1))
 
         # 如果进程已退出，立即失败
         if ! is_running; then
@@ -246,17 +272,7 @@ start_service() {
             return 1
         fi
 
-        # 进程稳定运行超过 min_stable_time 秒且无致命错误，认为启动成功
-        if [ $count -ge $min_stable_time ]; then
-            if [ -s "$error_file" ] && grep -qE "^Traceback|^OSError:|^Exception:" "$error_file" 2>/dev/null; then
-                echo " failed."
-                echo "Failed to start service."
-                echo "Error:"
-                cat "$error_file"
-                _state_clear
-                return 1
-            fi
-            # 进程稳定运行且无致命错误
+        if _http_ready "$pid" "$_port"; then
             echo " done."
             echo "Service started successfully (PID: $pid)"
             echo "Logs: $log_file"
@@ -265,9 +281,15 @@ start_service() {
         fi
     done
 
-    # 超时
+    # 超时：进程多半还卡在初始化，保留进程和状态——之后 start 会报「未就绪」，stop / restart 照常可用
     echo " timeout."
-    echo "Check logs: $log_file"
+    echo "Service did not become ready within ${startup_timeout} seconds."
+    if [ -s "$error_file" ]; then
+        echo "Error:"
+        cat "$error_file"
+    else
+        echo "Check logs: $log_file"
+    fi
     return 1
 }
 
@@ -385,7 +407,7 @@ case "${1:-start}" in
         show_state
         ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|state}"
+        echo "Usage: \"$PROJECT_ROOT/setup.sh\" {start|stop|restart|status|state}"
         exit 1
         ;;
 esac

@@ -38,10 +38,20 @@ TBD - created by archiving change add-session-continue. Update Purpose after arc
 
 #### Scenario: 映射自动过期
 
-- **GIVEN** 映射已创建超过 7 天
+- **GIVEN** 映射已创建超过 `SESSION_EXPIRE_DAYS`（默认 30 天）且期间未被续期
 - **WHEN** 查询该映射
 - **THEN** 返回 `null`
 - **AND** 映射从存储中删除
+
+#### Scenario: 查询映射命中时续期
+
+- **GIVEN** 网关按 key 查询映射（用户回复消息定位会话，或出站时校验被回复消息的归属）
+- **AND** 该 key 在存储中有未过期的映射
+- **WHEN** 持久化层返回该映射
+- **THEN** 持久化层将该映射的 `created_at` 刷新为当前时间
+- **AND** 映射的其余字段（`session_id`、`project_dir` 等）保持不变
+- **AND** 同一秒内的重复续期不重复写盘
+- **AND** 续期落盘失败不影响本次查询结果
 
 #### Scenario: 映射持久化
 
@@ -257,7 +267,7 @@ MessageSessionStore SHALL 支持定期清理过期的映射数据，防止数据
 - **GIVEN** 飞书网关正在运行
 - **WHEN** 触发清理任务（如每小时一次）
 - **THEN** 扫描所有映射
-- **AND** 删除 `created_at` 超过 7 天的条目
+- **AND** 删除 `created_at` 超过 `SESSION_EXPIRE_DAYS` 的条目
 - **AND** 更新存储文件
 - **AND** 记录清理数量
 
@@ -417,15 +427,7 @@ Callback 后端 SHALL 按以下优先级确定使用哪个 agent command：请�
 - **GIVEN** 某 session 的消息已收敛到话题流中
 - **AND** 话题流中的消息已在 MessageSessionStore 中建立映射
 - **WHEN** 用户在话题内直接发送消息（非回复某条具体消息）
-- **THEN** 飞书事件的 `parent_id` 为话题根消息或最近一条消息
-- **AND** 系统通过 `MessageSessionStore.get(parent_id)` 找到对应的 session
-- **AND** 继续该会话
-
-#### Scenario: 话题内回复具体消息继续会话
-
-- **GIVEN** 某 session 的消息已收敛到话题流中
-- **WHEN** 用户在话题内回复某条具体的系统消息或用户消息
-- **THEN** 飞书事件的 `parent_id` 为被回复的消息 ID
+- **THEN** 飞书事件的 `parent_id` 为话题根消息 ID
 - **AND** 系统通过 `MessageSessionStore.get(parent_id)` 找到对应的 session
 - **AND** 继续该会话
 
@@ -590,9 +592,10 @@ Callback 后端 SHALL 提供 `POST /cb/session/set-last-message-id` 端点，供
 
 #### Scenario: session 已过期
 
-- **GIVEN** SessionChatStore 中该 session 已过期（超过 7 天未更新）
+- **GIVEN** SessionChatStore 中该 session 已过期（超过 `SESSION_EXPIRE_DAYS` 未更新）
 - **WHEN** 收到设置请求
-- **THEN** 返回 HTTP 500，body 为 `{"success": false, "error": "Failed to set last_message_id"}`
+- **THEN** 过期记录视同不存在，按「session 不存在时自动创建」重建（旧字段不保留）
+- **AND** 返回 `{"success": true}`
 
 #### Scenario: 缺少必要参数
 

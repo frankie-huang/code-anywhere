@@ -6,11 +6,16 @@
 #   1. 自动下载源码（如不在源码目录）
 #   2. 执行 install.sh 的依赖检测和 hook 配置
 #   3. 自动配置 .env 为 OpenAPI 模式并写入飞书凭证
+#   4. 环境检查 / 交互式初始化 / 卸载（转交 src/setup/ 下的入口脚本）
 #
 # 用法：
+#   环境检查：./setup.sh check
+#   初始化：  ./setup.sh init
+#   卸载：    ./setup.sh uninstall
 #   单机模式：./setup.sh --app-id=cli_xxx --app-secret=xxx [--verification-token=xxx] [--owner-id=xxx] [--port=8080]
 #   分离模式：./setup.sh --gateway-url=ws://host:port --owner-id=xxx [--port=8080]
 #   更新：    ./setup.sh update
+#   服务管理：./setup.sh start|stop|restart|status|state
 #   ./setup.sh --help
 #
 # 单机模式 lark-oapi 安装逻辑：
@@ -69,16 +74,26 @@ OWNER_ID=""
 PORT=""
 SHOW_HELP=false
 
+# 辅助函数：记录子命令；重复出现即报错，不让后者静默覆盖前者
+set_action() {
+    if [ -n "$ACTION" ]; then
+        echo "错误: 子命令不能重复（$ACTION 与 $1）"
+        echo "使用 --help 查看帮助"
+        exit 1
+    fi
+    ACTION="$1"
+}
+
 for arg; do
     case "$arg" in
-        init)
-            ACTION="init"
+        check|init|uninstall)
+            set_action "$arg"
             ;;
         update)
-            ACTION="update"
+            set_action "update"
             ;;
         start|stop|restart|status|state)
-            ACTION="$arg"
+            set_action "$arg"
             ;;
         --app-id=*)
             APP_ID="${arg#*=}"
@@ -130,11 +145,13 @@ if [ "$SHOW_HELP" = true ] || [ $# -eq 0 ]; then
     echo "  --gateway-url=URL           飞书网关地址（必填，如 ws://host:port）"
     echo "  --owner-id=ID               飞书用户 ID（必填）"
     echo ""
-    echo "初始化:"
+    echo "检查 / 初始化 / 卸载:"
+    echo "  check                       检查运行环境（依赖与 Hook 超时配置，只读）"
     echo "  init                        交互式初始化配置（引导生成 .env）"
+    echo "  uninstall                   卸载：停服务、移除 Agent hook，数据文件逐项询问"
     echo ""
     echo "更新:"
-    echo "  update                      拉取最新代码并重启服务（需在源码目录执行）"
+    echo "  update                      拉取最新代码并重启服务（需用源码目录内的 $SCRIPT_NAME 执行）"
     echo ""
     echo "服务管理:"
     echo "  start                       启动服务"
@@ -167,20 +184,20 @@ fi
 SETUP_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOWNLOADED_SOURCE=false
 
-# 辅助函数：检查目录是否为完整的源码目录
+# 辅助函数：检查目录是否为完整的源码目录（标记文件须位置稳定，新旧版本的源码目录都要认得）
 is_valid_source_dir() {
     local dir="$1"
-    [ -f "${dir}/.env.example" ] && [ -f "${dir}/src/start-server.sh" ]
+    [ -f "${dir}/.env.example" ] && [ -f "${dir}/src/hook-router.sh" ]
 }
 
-# 辅助函数：检查是否在源码目录执行，否则退出
+# 辅助函数：检查脚本所在目录是否为完整的源码目录，否则退出
 require_source_dir() {
     local action="$1"
     if ! is_valid_source_dir "$SETUP_DIR"; then
-        echo "错误: $action 需要在源码目录执行"
+        echo "错误: $action 需要用源码目录内的 $SCRIPT_NAME 执行，当前脚本所在目录不是完整的源码目录"
         echo ""
-        echo "请先 cd 到源码目录："
-        echo "  cd <源码目录> && ./$SCRIPT_NAME $action"
+        echo "请改用源码目录内的 $SCRIPT_NAME："
+        echo "  <源码目录>/$SCRIPT_NAME $action"
         exit 1
     fi
 }
@@ -190,7 +207,8 @@ require_no_other_params() {
     local action="$1"
     if [ -n "$APP_ID" ] || [ -n "$APP_SECRET" ] || [ -n "$GATEWAY_URL" ] || [ -n "$OWNER_ID" ] || [ -n "$VERIFICATION_TOKEN" ] || [ -n "$PORT" ]; then
         echo "错误: $action 不能与其他参数一起使用"
-        echo "用法: ./$SCRIPT_NAME $action"
+        # 用法里给脚本的绝对路径：用户可能是从别的目录经脚本路径执行的
+        echo "用法: \"$SETUP_DIR/$SCRIPT_NAME\" $action"
         exit 1
     fi
 }
@@ -220,12 +238,14 @@ ask_yes_no() {
 }
 
 # =============================================================================
-# init 子命令：交互式初始化配置
+# check / init / uninstall 子命令：环境检查、交互式初始化与卸载（转交 Python 入口脚本）
 # =============================================================================
 
-if [ "$ACTION" = "init" ]; then
-    require_no_other_params "init"
-    require_source_dir "init"
+# 辅助函数：运行 src/setup/setup_<action>.py（参数与目录校验、Python 检测三个子命令共用）
+run_setup_script() {
+    local action="$1"
+    require_no_other_params "$action"
+    require_source_dir "$action"
 
     SOURCE_DIR="$SETUP_DIR"
 
@@ -236,13 +256,21 @@ if [ "$ACTION" = "init" ]; then
         exit 1
     fi
 
-    # 全流程由 Python 脚本完成（配置 .env → 依赖检测 → Hook → 服务启动）
-    "$PYTHON3" "${SOURCE_DIR}/src/setup_init.py" "$SOURCE_DIR"
+    # -B：不让 Python 写 .pyc 缓存。不加的话，脚本一启动（导入 setup_common 时）
+    # 就会在源码目录生成 __pycache__——check 承诺只读，init / uninstall 里用户还没
+    # 做任何选择（选「取消」也会留下它；选「确认卸载」则向导下一步就要去删自己刚生成的缓存）
+    "$PYTHON3" -B "${SOURCE_DIR}/src/setup/setup_${action}.py" "$SOURCE_DIR"
     exit $?
-fi
+}
+
+case "$ACTION" in
+    check|init|uninstall)
+        run_setup_script "$ACTION"
+        ;;
+esac
 
 # =============================================================================
-# update 子命令：校验并执行（必须在源码目录执行，提前退出避免执行后续逻辑）
+# update 子命令：校验并执行（要求脚本位于源码目录内，提前退出避免执行后续逻辑）
 # =============================================================================
 
 # 提取配置文件中的所有键名（每行一个）
@@ -276,13 +304,15 @@ if [ "$ACTION" = "update" ]; then
     require_no_other_params "update"
     require_source_dir "update"
 
-    # 直接在源码目录执行更新
+    # 脚本所在目录即源码目录
     SOURCE_DIR="$SETUP_DIR"
+    # 提示里的命令给脚本的绝对路径：update 可以在任意目录经脚本路径发起
+    CMD_PREFIX="\"$SOURCE_DIR/$SCRIPT_NAME\""
     set +e
 
     # 1. 停止服务
     print_section "停止服务"
-    "${SOURCE_DIR}/src/start-server.sh" stop
+    "${SOURCE_DIR}/setup.sh" stop
     STOP_EXIT=$?
     # stop 成功返回 0（无论服务是否运行），失败返回 1
     if [ $STOP_EXIT -ne 0 ]; then
@@ -301,7 +331,7 @@ if [ "$ACTION" = "update" ]; then
             print_error "git pull 失败: $GIT_PULL_OUTPUT"
             echo ""
             print_info "尝试恢复服务..."
-            "${SOURCE_DIR}/src/start-server.sh" start
+            "${SOURCE_DIR}/setup.sh" start || print_error "服务恢复失败，请处理上方错误后执行: $CMD_PREFIX restart"
             exit 1
         fi
     else
@@ -309,18 +339,18 @@ if [ "$ACTION" = "update" ]; then
         print_info "请手动下载最新代码"
         echo ""
         print_info "尝试恢复服务..."
-        "${SOURCE_DIR}/src/start-server.sh" start
+        "${SOURCE_DIR}/setup.sh" start || print_error "服务恢复失败，请处理上方错误后执行: $CMD_PREFIX restart"
         exit 1
     fi
 
     # 3. 启动服务
     print_section "启动服务"
-    if "${SOURCE_DIR}/src/start-server.sh" start; then
+    if "${SOURCE_DIR}/setup.sh" start; then
         check_config_diff "${SOURCE_DIR}/.env.example" "${SOURCE_DIR}/.env"
         echo ""
         print_success "更新完成"
     else
-        print_error "代码已更新，但服务启动失败，请检查上方错误信息"
+        print_error "代码已更新，但服务启动失败，请处理上方错误后执行: $CMD_PREFIX restart"
         exit 1
     fi
 
@@ -328,7 +358,7 @@ if [ "$ACTION" = "update" ]; then
 fi
 
 # =============================================================================
-# 服务管理子命令：start/stop/restart/status/state（必须在源码目录执行）
+# 服务管理子命令：start/stop/restart/status/state（要求脚本位于源码目录内）
 # =============================================================================
 
 case "$ACTION" in
@@ -336,9 +366,8 @@ case "$ACTION" in
         require_no_other_params "$ACTION"
         require_source_dir "$ACTION"
 
-        # 执行服务管理命令
-        "${SETUP_DIR}/src/start-server.sh" "$ACTION"
-        exit $?
+        # exec 转发：让调用方（如向导 restart）的超时直接作用于执行启停的进程
+        exec "${SETUP_DIR}/src/setup/start-server.sh" "$ACTION"
         ;;
 esac
 
@@ -411,13 +440,8 @@ else
     fi
 fi
 
-# 设置命令前缀（用于提示信息）
-# 如果脚本不在源码目录内，提示用户需要先 cd 到源码目录
-if [ "$SETUP_DIR" = "$SOURCE_DIR" ]; then
-    CMD_PREFIX="./$SCRIPT_NAME"
-else
-    CMD_PREFIX="cd '$SOURCE_DIR' && ./$SCRIPT_NAME"
-fi
+# 设置命令前缀（用于提示信息）：一律给脚本的绝对路径，在任何目录执行都能照着用
+CMD_PREFIX="\"$SOURCE_DIR/$SCRIPT_NAME\""
 
 # =============================================================================
 # 加载 install.sh 的函数
@@ -881,7 +905,7 @@ fi
 print_section "启动回调服务"
 
 SERVER_OK=true
-if ! "${SOURCE_DIR}/src/start-server.sh" restart; then
+if ! "${SOURCE_DIR}/setup.sh" restart; then
     SERVER_OK=false
 fi
 
@@ -917,12 +941,8 @@ echo ""
 echo -e "${BOLD}下一步操作：${NC}"
 echo ""
 
-# 构造重启命令提示（根据脚本所在目录是否在源码目录决定是否加 cd 前缀）
-if [ "$SETUP_DIR" = "$SOURCE_DIR" ]; then
-    RESTART_CMD="./src/start-server.sh restart"
-else
-    RESTART_CMD="cd '$SOURCE_DIR' && ./src/start-server.sh restart"
-fi
+# 重启命令提示沿用命令前缀（脚本的绝对路径）
+RESTART_CMD="${CMD_PREFIX} restart"
 
 STEP=1
 if [ "$SERVER_OK" = false ]; then

@@ -9,12 +9,16 @@ token 长期有效（无明确过期时间），但可能因腾讯风控失效�
 
 import json
 import logging
+import os
 import shutil
 import subprocess
+import sys
 import time
 from http.client import HTTPException
 from typing import Callable, Optional, Tuple
 from urllib import request as url_request
+
+from platforms import qrcodegen
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +27,10 @@ POLL_INTERVAL_SEC = 2
 # 扫码总超时（deadline 计时，见下方循环；单次状态请求为长轮询，挂 35 秒）
 LOGIN_TIMEOUT_SEC = 300
 SINGLE_POLL_TIMEOUT_SEC = 35
+# 二维码四周的静区（模块数）。QR 规范要求 ≥4，这里故意只留 1 把码画小
+# （上下各 1 个模块行、左右各 1 列），剩余静区靠终端窗口本身的空白——
+# 实扫验证微信可识别；码贴近窗口边缘或其他文字时可能变难扫
+QR_QUIET_MODULES = 1
 
 
 def _http_get_json(url: str, timeout: int = 30) -> dict:
@@ -62,13 +70,60 @@ def _try_open_url(url: str) -> None:
             return
 
 
+def _print_qr(qr_url: str, _emit: Callable[[str], None]) -> bool:
+    """把 URL 编成二维码、用半块字符（▀▄█ 空格）画到终端；画成返回 True
+
+    每个字符占 1 模块宽 × 2 模块高。纠错下限 MEDIUM（15%；编码器在尺寸不变时
+    可自动提到更高档），终端翻拍实测可扫、码比 HIGH 小一圈。块字符在部分终端
+    配置下按 2 列显示（东亚 Ambiguous 宽度），那种终端画出来会变形。
+
+    画不成一律返回 False、原因写日志（环境原因 debug 级，异常 warning 级），
+    调用方退回 URL——登录不能依赖二维码能否编码 / 终端够不够宽 / 编码能否表示
+    块字符。只查列数不查行数：终端不够高时码会被滚出屏幕，用户可上滚查看。宽度按 sys.stdout 查而不用
+    shutil.get_terminal_size()：后者查 sys.__stdout__，向导把 stdout 接到
+    /dev/tty 后两者就不是一个流了
+    """
+    try:
+        qr = qrcodegen.QrCode.encode_text(qr_url, qrcodegen.QrCode.Ecc.MEDIUM)
+    except Exception as e:
+        logger.warning("[wechat-login] 二维码编码失败，退回 URL: %s", e)
+        return False
+    size = qr.get_size()
+    span = size + QR_QUIET_MODULES * 2
+
+    def dark(x: int, y: int) -> bool:
+        x -= QR_QUIET_MODULES
+        y -= QR_QUIET_MODULES
+        return 0 <= x < size and 0 <= y < size and qr.get_module(x, y)
+
+    rows = [''.join(
+        '█' if dark(x, y) and dark(x, y + 1) else
+        '▀' if dark(x, y) else
+        '▄' if dark(x, y + 1) else ' '
+        for x in range(span)) for y in range(0, span, 2)]
+    try:
+        cols = os.get_terminal_size(sys.stdout.fileno()).columns
+    except (AttributeError, OSError, ValueError):
+        logger.debug("[wechat-login] stdout 不是终端，不画二维码")
+        return False
+    if cols < span:
+        logger.debug("[wechat-login] 终端 %d 列窄于二维码 %d 列，不画", cols, span)
+        return False
+    try:
+        _emit('\n'.join(rows))
+    except UnicodeEncodeError as e:
+        logger.warning("[wechat-login] 终端无法显示块字符，退回 URL: %s", e)
+        return False
+    return True
+
+
 def login(base_url: str, interactive: bool = False) -> Optional[Tuple[str, str]]:
     """QR 扫码登录
 
     Args:
         base_url: iLink API 地址
-        interactive: True 时用 print 输出到终端（setup_init.py 调用）；
-                     False 时用 logger 输出到日志文件（adapter fallback）
+        interactive: True 时用 print 输出到终端（setup_platform.py 调用）；
+                     False 时用 logger 输出到日志文件（非交互分支，当前无调用方）
 
     Returns:
         (bot_token, owner_id) — owner_id 即 ilink_user_id，发消息时作为 receive_id
@@ -105,11 +160,15 @@ def login(base_url: str, interactive: bool = False) -> Optional[Tuple[str, str]]
         logger.error("[wechat-login] 返回数据缺少 qrcode 字段")
         return None
 
-    # 2. 输出二维码 URL
-    _emit("[wechat-login] 请用微信扫描二维码登录")
-    _emit("[wechat-login] 步骤 1: 浏览器打开此 URL 显示二维码图片:")
-    _emit(f'[wechat-login]   {qr_url}')
-    _emit("[wechat-login] 步骤 2: 用微信「扫一扫」扫描浏览器中的二维码图片")
+    # 2. 展示二维码：交互模式下直接在终端画出来（扫屏幕即可）；终端太窄、
+    #    非交互（写日志）或画不出来时退回让用户自己打开 URL
+    _emit("[wechat-login] 请用微信「扫一扫」扫描二维码登录")
+    if interactive and _print_qr(qr_url, _emit):
+        _emit(f"[wechat-login] 扫不了？浏览器打开此 URL 显示二维码图片: {qr_url}")
+    else:
+        _emit("[wechat-login] 浏览器打开此 URL 显示二维码图片:")
+        _emit(f"[wechat-login]   {qr_url}")
+    # 终端已画出码时仍尝试打开浏览器：远程 SSH 下浏览器在本机、终端在远端，两处都能扫
     _try_open_url(qr_url)
 
     # 3. 轮询扫码状态

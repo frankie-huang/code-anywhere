@@ -22,7 +22,7 @@ SCRIPT = os.path.join(ROOT, 'src', 'lib', 'wechat.sh')
 
 def _extract_function(name):
     """按函数名提取定义，到独占一行的顶格 } 结束"""
-    with open(SCRIPT) as f:
+    with open(SCRIPT, encoding='utf-8') as f:
         text = f.read()
     match = re.search('^' + re.escape(name) + r'\(\) \{\n.*?^\}[ \t]*$',
                       text, re.S | re.M)
@@ -31,13 +31,18 @@ def _extract_function(name):
 
 
 def _run(code, env_overrides, argv=()):
-    """bash -c 执行注入片段；剔除可能干扰的 WCT_* / TEMPLATE_* 环境变量"""
+    """bash -s 执行注入片段，argv 作为 "$@"；剔除可能干扰的 WCT_* /
+    TEMPLATE_* 环境变量。片段含中文注释，经 stdin 以 UTF-8 喂入——C locale
+    下 argv 按 ASCII 编码会崩；输出手动解码"""
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('WCT_', 'TEMPLATE_'))}
     env.update(env_overrides)
-    return subprocess.run(
-        ['/bin/bash', '-c', code, 'test'] + list(argv), cwd=ROOT, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    result = subprocess.run(
+        ['/bin/bash', '-s'] + list(argv), input=code.encode('utf-8'),
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result.stdout = result.stdout.decode('utf-8', 'replace')
+    result.stderr = result.stderr.decode('utf-8', 'replace')
+    return result
 
 
 RENDER_PRELUDE = 'log_error() { :; }\nget_template_variant() { echo default; }\n'
@@ -51,7 +56,7 @@ class TestRenderPostProcess(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
 
     def _write(self, template):
-        with open(os.path.join(self.tmp, 't.txt'), 'w') as f:
+        with open(os.path.join(self.tmp, 't.txt'), 'w', encoding='utf-8') as f:
             f.write(template)
 
     def _render(self, argv=()):

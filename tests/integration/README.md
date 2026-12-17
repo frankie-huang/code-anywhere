@@ -50,7 +50,8 @@
 在项目根目录的 `.env` 文件中配置：
 
 ```bash
-# 飞书 Webhook URL（必需，否则会回退到终端模式）
+# 飞书 Webhook 模式（遗留；本测试的 Webhook 用例需显式配 webhook）
+FEISHU_SEND_MODE=webhook
 FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxx
 
 # 回调服务地址（可选，默认 http://localhost:8080）
@@ -60,7 +61,7 @@ CALLBACK_SERVER_URL=http://localhost:8080
 ### 2. 启动回调服务（交互模式需要）
 
 ```bash
-./src/start-server.sh start
+./setup.sh start
 ```
 
 ## 测试模式说明

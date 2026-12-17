@@ -5,6 +5,7 @@ HTTP Handler - HTTP 请求处理器
 
 GET 路由：
     - /ws/tunnel: WebSocket 隧道入口点
+    - /health: 健康检查（免鉴权；进程号只回给本机直连的请求）
     - /status: 服务状态
     - /allow, /always, /deny, /interrupt: 权限决策回调
 
@@ -17,6 +18,7 @@ POST 路由：
 
 import json
 import logging
+import os
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -95,6 +97,16 @@ class HttpRequestHandler(BaseHTTPRequestHandler):
             return
 
         # ===== Callback 后端侧路由 =====
+        if path == '/health':
+            # pid 只回给本机直连的请求（启动脚本据此核对本进程）：对外的健康检查
+            # 不暴露进程号。经反向代理转发的请求带 X-Forwarded-For，同样不回
+            payload = {'status': 'ok'}
+            # 回环地址判定与 _TRUSTED_PROXIES 是两个安全边界：扩充可信代理不应让代理拿到 pid
+            if self.client_address[0] in ('127.0.0.1', '::1') and 'X-Forwarded-For' not in self.headers:
+                payload['pid'] = os.getpid()
+            send_json(self, 200, payload)
+            return
+
         if path == '/status':
             handle_status(self)
             return

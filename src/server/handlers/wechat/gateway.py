@@ -99,9 +99,9 @@ def handle_send_message(binding: Dict[str, Any],
     # 回复 = 交互未建立，Hook 须回退终端，不能让通知「看似成功」）。
     # 注意消息可能已投递，回退后该通知成为残留——用户引用它会收到
     # 未命中提示（D3 残留契约），可接受的降级
-    store = MessageSessionStore.get_instance()
+    msg_store = MessageSessionStore.get_instance()
     if msg_type == 'ask_question':
-        if not store or not store.save_questions(
+        if not msg_store or not msg_store.save_questions(
                 f'{receive_id}:questions:{request_id}', questions):
             logger.error("[wechat-send] questions persist failed: %s",
                          request_id[:12])
@@ -113,12 +113,12 @@ def handle_send_message(binding: Dict[str, Any],
     # 锚点（部分存留会让用户引用到「Hook 已回退终端」的通知发决策）
     if session_id:
         chunk_ids = list(result)
-        if not store:
+        if not msg_store:
             return True, {'success': False, 'error': 'anchor store missing'}
         anchor_keys = [f'{receive_id}:{m}' for m in chunk_ids]
-        if not store.save_batch(anchor_keys, session_id, project_dir,
-                                request_id=request_id,
-                                record_type=msg_type):
+        if not msg_store.save_batch(anchor_keys, session_id, project_dir,
+                                    request_id=request_id,
+                                    record_type=msg_type):
             logger.error("[wechat-send] anchor batch persist failed "
                          "(%s chunks)", len(chunk_ids))
             return True, {'success': False,

@@ -23,8 +23,9 @@
 # 初始化
 # =============================================================================
 
-# 获取脚本所在目录（支持软链接）
-SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# 获取脚本所在目录（支持软链接；macOS 12.3 前无 readlink -f，依次回退 realpath / python3，
+# 都没有时按调用路径——非软链调用仍能定位）
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || realpath "${BASH_SOURCE[0]}" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")"
 
 # 初始化核心库（路径、环境、日志）
 source "$SCRIPT_DIR/lib/core.sh"

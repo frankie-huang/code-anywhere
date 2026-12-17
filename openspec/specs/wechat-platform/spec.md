@@ -5,8 +5,8 @@ TBD - created by archiving change add-wechat-platform. Update Purpose after arch
 ## Requirements
 ### Requirement: 微信扫码登录与凭据管理
 
-系统 SHALL 通过 iLink 扫码登录获取 `bot_token` 与 `ilink_user_id`：安装向导展示
-二维码（图片 URL），轮询扫码状态（wait → scaned → confirmed/expired），confirmed
+系统 SHALL 通过 iLink 扫码登录获取 `bot_token` 与 `ilink_user_id`：安装向导在终端
+渲染二维码（终端画不出来时退回展示图片 URL），轮询扫码状态（wait → scaned → confirmed/expired），confirmed
 时将 bot_token 持久化到 `runtime/wechat_token.json`（权限 0600）并把
 `ilink_user_id` 写入 `.env` 的 `WECHAT_OWNER_ID`。bot_token 长期有效、无过期
 机制，失效时用户删除 token 文件重新扫码。
@@ -14,7 +14,7 @@ TBD - created by archiving change add-wechat-platform. Update Purpose after arch
 #### Scenario: 首次安装扫码
 
 - **WHEN** 用户在安装向导选择 wechat 平台
-- **THEN** 终端展示二维码 URL，扫码确认后凭据落盘、OWNER_ID 写入 .env
+- **THEN** 终端渲染二维码（宽度不够或非终端时退回给出图片 URL），扫码确认后凭据落盘、OWNER_ID 写入 .env
 - **AND** token 文件权限为 0600，日志中不出现 token 明文
 
 #### Scenario: token 失效
@@ -122,7 +122,7 @@ value 的 request_id / type 为微信侧扩展字段，飞书侧不写入（零�
 入站引用消息取 `ref_msg.message_item.msg_id` 拼 owner 前缀精确查回。审批关键词（y/n/a/s）与问卷答案的
 解析 SHALL 依据被引记录的 type 判定（问卷锚点下的 y 不是审批动作）；
 超长消息自动分片时 SHALL 逐片记录（各片的 message_id 均映射到同一
-session/request_id）；引用任一片均可路由。锚点过期（7 天）不等于权限请求有效，请求可否决策由决策端点判断。无匹配（消息过期/非本系统消息）SHALL 向用户发送指引
+session/request_id）；引用任一片均可路由。引用命中即续期锚点；锚点过期（`SESSION_EXPIRE_DAYS`）不等于权限请求有效，请求可否决策由决策端点判断。无匹配（消息过期/非本系统消息）SHALL 向用户发送指引
 提示，不静默丢弃。
 
 #### Scenario: 引用审批通知回复决策关键词

@@ -4,6 +4,108 @@ All notable changes to this project will be documented in this file.
 
 ## [Released]
 
+### Added - 2026-12-16
+
+#### 微信扫码登录改为在终端直接渲染二维码
+
+- **背景**：`setup.sh init` 选微信平台时，扫码登录只能给一个 URL 让用户在浏览器里打开显示二维码图片；服务器本来常无 GUI，再开浏览器是多一步
+- **改动**：
+  - `wechat_login.py` 交互模式下把扫码 URL 编成二维码直接画在终端（半块字符 `▀▄█` 渲染，22 行 × 43 列），用户扫屏幕即可；末尾仍附 URL 兜底，`_try_open_url` 保留（远程 SSH 下浏览器在本机、终端在远端，两处都能扫）
+  - 码只在「交互模式 + stdout 是终端 + 终端列数 ≥ 码宽 + 编码成功」时画出；任一条件不满足（非终端、太窄、URL 超长、终端编码表示不了块字符）一律退回原 URL 流程并写日志，登录不因二维码失败而中断。宽度按当前 `sys.stdout` 查（向导会把 stdout 接到 `/dev/tty`，不能用 `shutil.get_terminal_size()` 查原始流）
+  - 内嵌 Nayuki `qrcodegen.py` 1.8.0（MIT，单文件 909 行，零依赖）：相对上游只改 Python 3.6 兼容所需的注解与 import（上游的 `from __future__ import annotations`、`collections.abc.Sequence[int]` 下标、`re.Pattern` 注解在 3.6 不可用），编码逻辑未动，已用 3.6 / 3.7 / 3.8 真解释器验证导入，并按四档纠错与上游版逐位对拍模块矩阵
+- **范围**：只影响交互向导的微信登录；服务端 `adapter fallback` 登录走日志路径，不画码
+- **验证**：`test_wechat_platform_basics.py` 新增 8 项（渲染逐字符对照编码器模块矩阵、静区、非终端 / 差一列 / 窄终端退回、超长 URL 与 GBK 编码终端不中断登录、非交互不画码，全部在真实伪终端上跑）；变异 8 种错误实现全部被拦住；用户实扫确认可识别。codex + claude 双评审（报 3 条 P2：宽度查错流、URL 超长与编码不支持会切断登录路径，均已修）
+
+### Added - 2026-12-15
+
+#### `setup.sh` 新增 `check` 子命令：只读环境检查（依赖 + Hook 超时配置）
+
+- **功能**：`./setup.sh check` 检测已启用 Agent 的 CLI 依赖，并逐个检查其 PermissionRequest hook 的超时是否大于服务端超时；全程只读，不写任何配置、不建 `__pycache__`，刚克隆、未跑过 `init` 的仓库可直接执行
+- **退出码**：必需依赖缺失、或服务端配置非法（如 `FEISHU_OWNER_ID` 格式错）时为 1，其余为 0；超时问题只提示不改退出码。配置非法时打印服务端原话、跳过超时检查，依赖检测照常跑完
+- **与向导同源**：依赖检测复用 `DependencyChecker.check_all`，启用的 Agent 与服务端超时直接调服务端 `config` 模块读取，本项目的 hook 由配置器判定归属——check 的结论与 `init`、服务端运行时一致，不另写一套规则；多部署共存时只认指向本项目的 hook，`~` 写法能认出
+- **不在范围**：`install.sh --check` 暂未移除，随 `install.sh` 退役一起处理
+- **验证**：新增 `tests/test_setup_check.py` 25 项、`test_setup_hook_identity.py` 增 3 项；畸形配置各层穷举不崩溃；codex 多轮评审
+
+### Changed - 2026-12-15
+
+#### 消息锚点过期天数跟随 SESSION_EXPIRE_DAYS，读取命中即续期
+
+- **背景**：回复消息定位会话用的映射（`MessageSessionStore`，飞书与微信共用）过期时间硬编码 7 天，而会话过期 `SESSION_EXPIRE_DAYS` 默认 30 天——锚点先到期，session 还在但回复报「无法找到对应的会话」
+- **改动**：
+  - 锚点过期跟随 `SESSION_EXPIRE_DAYS`，与 `SessionChatStore` 同一来源、同一默认值；`MessageSessionStore.initialize` 新增可选的 `expire_seconds`
+  - 续期并入 `MessageSessionStore.get`：命中即刷新 `created_at`，同一把锁内只读一次盘，取代 `get` + `touch` 两次加锁的做法。飞书会话定位、微信引用路由、网关 `reply_to` 归属校验三处读取方自动续期；问卷题目（`get_questions`）保持只读
+  - 续期落盘失败或抛异常不影响本次读取结果，已命中的锚点不会被变成查不到；读取异常的日志不再带 key（非法 key 可达请求体上限，在锁内格式化会阻塞读写）
+  - `.env.example` 的 `SESSION_EXPIRE_DAYS` 说明补充锚点；全仓写死的「7 天」同步，并订正 `session-continue` spec 的两处过时描述：SessionChatStore「超过 7 天未更新」、`set-last-message-id` 对过期 session「返回 500」（实现是视同不存在、自动重建）
+- **范围**：已有记录无格式变化、不需迁移，只是按新阈值晚些过期；微信的权限审批 / 问卷锚点被引用时同样续期，能否决策仍由决策端点判断；带 `reply_to` 的出站消息因归属校验会多一次续期写盘
+- **验证**：`test_message_session_store` 扩充至 25 例，钉住默认 30 天与 `initialize` 覆盖（`get` / `get_questions` / `cleanup_expired` 均按新阈值）、`get` 命中续期（整数秒、其余字段不变、同秒去抖、只读一次盘且写回在锁内）、续期失败不影响命中、读异常与空值 / 损坏记录的处理；`test_session_facade_resolve_touch` 3 例钉住会话定位的命中、过期、无 `parent_id` 三条路径。变异验证确认断言能拦住「过期判定先取整」「去抖按浮点时间比较」「多读一次盘」「写回挪到锁外」「读异常逸出」「空值记录被续期复活」「续期写入浮点秒」「失败分支裁掉字段」几种错误实现。codex 评审多轮
+
+### Fixed - 2026-12-15
+
+#### 话题模式下活跃话题不再在根消息发出 7 天后断链：会话定位命中锚点时续期
+
+- **现象**：`REPLY_IN_THREAD` 模式下，一个每天都在对话的话题，在话题根消息发出满 7 天后，所有回复都报「无法找到对应的会话」，只能重新 `/new`
+- **根因**：话题内所有消息的 `parent_id` 恒为话题根消息 ID，路由永远查根锚点；而 `MessageSessionStore` 的锚点按 `created_at` 7 天过期，根锚点只在它自己落盘那一刻写过一次 `created_at`，之后每轮对话写的都是新消息的锚点，根记录再无任何路径刷新——无论话题多活跃，根锚点必然过期
+- **修复**：`MessageSessionStore` 新增 `touch(key)`，只刷新 `created_at`（不走 `save` 的整条替换，避免洗掉微信锚点的 `request_id`/`type`），同秒去抖，记录不存在或已过期时返回 False 不复活；`SessionFacade.resolve_from_message` 命中 `parent_id` 映射时调一次 `touch`
+- **范围**：普通消息与 `/reply` `/stop` `/copy` `/mute` 等需要定位当前会话的命令共用该入口，一并续期；微信入站路由不经该入口，不受影响
+- **验证**：`test_message_session_store` 新增 9 例（续期精确值、其余字段不变、缺失 / 空 key / 过期 / 落盘失败返回 False、恰好七天仍有效、过期边界与 `get` 同精度、同秒内不重复落盘），新增 `test_session_facade_resolve_touch` 3 例（命中即续期且路由结果不变、已过期锚点不续期不复活、无 `parent_id` 不续期）；变异验证确认断言能拦住「过期判定先取整或写成 `>=`」「去抖按浮点时间比较」「命中后不续期」「未命中也续期」几种错误实现。codex 评审多轮
+
+### Added - 2026-12-14
+
+#### 新增 `/health` 健康检查端点，服务启动改为显式就绪检测，权限 Socket 改为启动期同步监听
+
+- **背景**：此前 `start-server.sh` 以「进程存活满 5 秒且 stderr 无致命报错」猜启动成功——既可能把慢失败误判成功，又会在快启动时白等 5 秒、慢启动（>5 秒）时提前报成功；权限 Unix Socket 在后台线程里绑定，路径不可用时静默失败而不中断启动
+- **改动**：
+  - `src/server/handlers/http_handler.py`：新增免鉴权 `GET /health`，默认返回 `{"status": "ok"}`，仅本机直连（`127.0.0.1`/`::1` 且无 `X-Forwarded-For`）时附带当前进程 `pid`
+  - `src/server/main.py`：`run_socket_server()` 改为在主线程同步完成 `unlink`/`bind`/`chmod 600`/`listen`，路径不可用时立刻中止启动，随后再起后台线程 accept
+  - `src/setup/start-server.sh`：启动等待改为每秒轮询本机 `/health` 并核对返回的 `pid` 与本次启动进程一致（按 `SECONDS` 计 25 秒超时，超时保留进程与状态）；再次 `start` 时对已在运行的进程同样校验 `/health`，未就绪则提示 `restart`
+- **验证**：`bash -n` 与 `test_start_server_is_running` 7 项通过；真实 `HTTPServer` + `curl` 验证本机直连返回 `pid`、带 `X-Forwarded-For` 不返回 `pid`；实测权限 socket 路径不可用时主线程同步抛 `FileNotFoundError`，正常路径权限 `0o600`。codex 评审多轮
+
+### Fixed - 2026-12-13
+
+#### 服务启动时端口已被占用不再误报成功：先绑定端口再初始化组件，退出清理不再反向加载 IM 平台
+
+- **现象**：`CALLBACK_SERVER_PORT` 已被其他进程占用时，`./setup.sh start` / `restart` 仍打印 `Service started successfully`，实际服务没起来，`startup_error.log` 与回调日志里都找不到原因
+- **根因**：HTTP 端口原先在全部 store、IM 适配器（含网络请求，耗时 5–14 秒）、Unix Socket 初始化完之后才绑定，冲突要到那时才暴露；`start-server.sh` 以「进程存活满 5 秒且 stderr 无致命报错」判启动成功，判成功后还删掉了 `startup_error.log`。冲突发生后进程也没能立刻退出：退出清理 `_graceful_shutdown` 无条件调用 `get_im_adapter()`，启动早期失败时适配器尚未创建，这一步反而把它现建出来——加载 `lark_oapi`、停一个没启动过的客户端，约 10 秒
+- **修复**：`_run_server()` 改为两段式——先绑定端口（只 bind 不监听，冲突时立刻失败）、组件初始化完成后再开始监听；网关注册与遥测仍在监听开始之后启动；中途任何一步失败都先释放端口再抛出。退出清理只关闭已初始化的 IM 适配器（新增 `platforms.get_initialized_im_adapter()`）
+- **可感知变化**：端口冲突时启动约 0.3 秒内失败退出，终端直接打印 `OSError: [Errno 98] Address already in use`，不再先做一轮 IM 初始化、不再动权限 socket
+- **验证**：真实进程对已被占用的端口启动实测 0.26 秒退出；初始化期间连接被拒、后台服务启动时端口已可连的时序验证通过。未加单测。codex 评审多轮。已裁决不改：两个实例在同一初始化窗口内并发启动时都能绑定成功，后开始监听的那个跑完初始化后才报错退出，与改动前一致
+
+### Added - 2026-12-10
+
+#### `setup.sh` 新增 `uninstall` 子命令：交互式卸载（停服务、移除 hook、数据文件逐项询问）
+
+- **功能**：`./setup.sh uninstall` 依次停止服务、移除 Claude Code / Codex 中的本项目 hook（其他 hook 保留，两个 Agent 一律都扫）、清理 `__pycache__`；`runtime/`、`log/`、`.env` 逐项询问是否删除，默认保留
+- **安全默认**：总确认默认「取消」，取消即零改动。数据项在停服前快照——停服脚本顺带建出的空 `log/`、`runtime/` 不在询问范围；软链只删链接本身；现场类型与预期不符（如 `.env` 是目录）时不删，只警告
+- **失败处理**：停服失败即中止（退出码 1），移除 hook、清理缓存、删除数据都不执行，提示先停服再重新卸载。hook 配置读取或写回失败时流程照常走完，但同样退出码 1，且不给出删除源码目录的命令（仍有 hook 指向它）。结束区对卸载前就在、仍留在源码目录的数据项（保留了或没删掉的）先警告「会随源码目录一并删除」，再给出删除源码目录的命令
+- **不在范围**：源码目录保留；网关侧绑定（分离部署）与飞书会话群不代劳，确认页给出处理入口
+- **验证**：新增 `tests/test_setup_uninstall.py` 11 项（取消零改动、停服失败即中止、hook 写回失败不给删除源码目录的命令、单个 Agent 移除失败不被另一个的成功掩盖、逐项独立决策、软链、类型不符、特殊文件），另有 `ServiceManager.stop()` 单测 2 项（`tests/test_setup_service_manager.py`），变异验证逐条确认断言能拦住对应的错误实现；/tmp 隔离副本的伪终端端到端覆盖全部删除、全部保留、取消、停服失败四种情形，真实环境未受影响。codex 评审多轮
+
+### Changed - 2026-12-10
+
+#### 服务管理脚本收进 `src/setup/`，统一经 `./setup.sh` 调用，旧路径 `src/start-server.sh` 不再存在
+
+- **改动**：内部脚本 `src/start-server.sh`、`src/setup_init.py` 分别移到 `src/setup/start-server.sh`、`src/setup/setup_init.py`；服务管理与交互式初始化统一经 `./setup.sh start|stop|restart|status|state|init`，不再让用户直接调用内部脚本
+- **升级注意**：旧版 README 曾把 `./src/start-server.sh` 作为启动命令。把它写进 systemd unit、cron 或自建脚本的，升级后旧路径已不存在，服务下次重启会起不来——请改用 `./setup.sh start`。从旧版本经 `./setup.sh update` 升级时，拉取代码后的那次自动重启仍会失败（原因见下方 `update` 条目的升级注意），手动执行一次 `./setup.sh start` 即可
+
+### Fixed - 2026-12-10
+
+#### `setup.sh update` 改经源码目录自身的入口停启，拉取代码后不再按旧版内存代码找内部脚本；失败分支给出手动重启命令
+
+- **根因**：`update` 流程的停服、启动与失败后的恢复都直接调用 `src/start-server.sh`。`git pull` 之后脚本内存里跑的仍是旧版代码，照旧路径找内部脚本——只要这一次发布挪动了文件位置，更新后的启动必然失败，服务停在已停止状态
+- **修复**：停服与三处启动改经 `"${SOURCE_DIR}/setup.sh" stop|start`——子进程从磁盘读取当下的版本，`git pull` 之后就是新版，内部脚本放在哪由新版自己决定
+- **可感知变化**：`git pull` 失败或源码目录不是 git 仓库时，自动恢复服务失败此前只带过启动自身的报错就退出，现在会明确提示「服务恢复失败」；更新后启动失败的提示由「请检查上方错误信息」改为给出具体命令。三处统一以「请处理上方错误后执行: ./setup.sh restart」收尾
+- **升级注意**：从内部脚本尚在 `src/` 下的旧版本执行 `./setup.sh update`，会恰好撞上这里修复的问题——停服、拉取代码后报「代码已更新，但服务启动失败」。手动执行 `./setup.sh start` 即可，只此一次
+- **验证**：`bash -n` 通过，三处失败分支的退出码与提示逐条核对；`update` 会真实停启服务，未做端到端
+
+### Performance - 2026-12-08
+
+#### `setup.sh init` 检测 Agent 命令参数支持改为先批量解析 `--help`、未声明的再实探
+
+- **背景**：向导配置 `CLAUDE_COMMAND` / `CODEX_COMMAND` 后，逐条实探命令是否支持 `--print` / `exec`——每条都要加载一次用户 shell（`-ic`，数百毫秒）并真的启动一次 Agent 进程（秒级），配置 5 条命令约 8 秒，随命令数线性增长
+- **改动**：`DependencyChecker` 新增 `check_agent_commands_support`：先一次 shell 取齐全部命令的 `--help`，按分隔标记分块，正则匹配选项声明行（`-p, --print` / `exec` 子命令行），命中的直接判支持；未命中、块解析失败或整批超时的才回原逐条实探。探测规则集中在 `AGENT_EXEC_PROBES` 表（参数名 / 声明行正则 / 回落实探方法名）
+- **取舍**：help 声明是比实探更弱的证据——包装函数转发 `--help` 但改写 `--print`、或 Examples 区段出现行首同形声明时会误判支持；各条在同一 shell 顺序执行、不做 subshell 隔离（fish 无此语法），前一条包装函数改 cwd / PATH 会影响后一条。以上均属已知误判面，真实执行时会报错、用户可感知
+- **验证**：本机 5 条命令 8.3s → 1.4s；claude 2.0.30 / 2.1.10 / 2.1.100 与当前版的 `--help` 声明行排版一致、正则全部命中，正文提及行与 `exec-server` 不命中；codex 三轮盲评，claude 独立评审一轮。新增 `tests/test_setup_agent_probe.py` 14 项
+
 ### Fixed - 2026-12-06
 
 #### `start-server.sh` 在 busybox 环境（Alpine 默认）永远判定服务未运行

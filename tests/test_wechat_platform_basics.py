@@ -440,6 +440,219 @@ class TestLoginHelpers(unittest.TestCase):
         popen.assert_not_called()
 
 
+
+class _TtyStdout:
+    """把 stdout 换成一个「指定列数的伪终端」流（上下文管理器）
+
+    _print_qr 按当前 sys.stdout 的真实终端宽度决定画不画，用真的 pty 比替身
+    贴近实际。写入的文本被捕获到 .text，不真的打到终端；encoding 给了就按该
+    编码严格编码后再存（模拟 GBK 之类表示不了块字符的终端）。cols=None 时
+    fileno() 抛 OSError，模拟重定向 / CI 的非终端
+    """
+
+    def __init__(self, cols, encoding=None):
+        self.cols = cols
+        self.encoding = encoding
+        self.chunks = []
+        self._fds = []
+
+    def _fileno(self):
+        if not self._fds:
+            raise OSError('not a terminal')
+        return self._fds[1]        # slave 端：登录代码查询宽度用的就是它
+
+    def __enter__(self) -> "_TtyStdout":
+        import fcntl
+        import io
+        import pty
+        import struct
+        import termios
+        from contextlib import redirect_stdout
+        if self.cols is not None:
+            self._fds = list(pty.openpty())      # 先登记：下面 ioctl 失败也要能关掉
+            fcntl.ioctl(self._fds[1], termios.TIOCSWINSZ, struct.pack('HHHH', 24, self.cols, 0, 0))
+        outer = self
+
+        class _Stream(io.TextIOBase):
+            def write(self, s):
+                if outer.encoding:
+                    s.encode(outer.encoding)           # 严格编码：表示不了就抛
+                outer.chunks.append(s)
+                return len(s)
+
+            def fileno(self):
+                return outer._fileno()
+
+        self._redirect = redirect_stdout(_Stream())
+        self._redirect.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self._redirect.__exit__(*exc)
+        for fd in self._fds:
+            os.close(fd)
+        return False
+
+    @property
+    def text(self):
+        return ''.join(self.chunks)
+
+
+def _print_qr_on_tty(qr_url):
+    """在 200 列的伪终端上调 _print_qr，返回 (是否画成, 捕获到的输出)"""
+    from platforms import wechat_login
+    got = []
+    with _TtyStdout(200):
+        ok = wechat_login._print_qr(qr_url, got.append)
+    return ok, got[0] if got else ''
+
+
+class TestPrintQr(unittest.TestCase):
+    """终端二维码：几何形状与字符集是可扫码的前提，钉死"""
+
+    URL = 'https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=b29a86c6a7c44f72d704162248b3c264&bot_type=3'
+
+    def test_rendering_matches_module_matrix(self):
+        """逐字符对照编码器的模块矩阵：每个半块字符的上下半格与矩阵一致
+        （静区奇偶会让同一图案在不同尺寸下落在不同行，手推字符形态不可靠）"""
+        from platforms.wechat_login import QR_QUIET_MODULES
+        from platforms import qrcodegen
+        qr = qrcodegen.QrCode.encode_text(self.URL, qrcodegen.QrCode.Ecc.MEDIUM)
+        size = qr.get_size()
+        ok, text = _print_qr_on_tty(self.URL)
+        self.assertTrue(ok)
+        lines = text.split('\n')
+
+        def dark(x: int, y: int) -> bool:
+            x -= QR_QUIET_MODULES
+            y -= QR_QUIET_MODULES
+            return 0 <= x < size and 0 <= y < size and qr.get_module(x, y)
+
+        span = size + QR_QUIET_MODULES * 2
+        self.assertEqual(span, len(lines[0]))
+        self.assertEqual({span}, {len(l) for l in lines})        # 无折行、行长一致
+        self.assertIn(len(lines) * 2, (span, span + 1))           # 每行 2 模块，span 奇数时末行只上半
+        self.assertTrue(set(text) <= set('█▀▄ \n'))
+        for row, line in enumerate(lines):
+            for col, ch in enumerate(line):
+                top = dark(col, row * 2)
+                bottom = dark(col, row * 2 + 1) if row * 2 + 1 < span else False
+                expected = '█' if top and bottom else '▀' if top else '▄' if bottom else ' '
+                self.assertEqual(expected, ch, f'row {row} col {col}')
+
+    def test_quiet_zone_is_blank(self):
+        from platforms.wechat_login import QR_QUIET_MODULES
+        ok, text = _print_qr_on_tty('x')
+        self.assertTrue(ok)
+        lines = text.split('\n')
+        quiet = QR_QUIET_MODULES
+        for row in lines:                                           # 左右静区
+            self.assertEqual(' ' * quiet, row[:quiet])
+            self.assertEqual(' ' * quiet, row[-quiet:])
+        self.assertTrue(set(lines[0]) <= {' ', '▄'})              # 上静区落在首行的上半块
+        self.assertTrue(set(lines[-1]) <= {' ', '▀'})             # 下静区落在末行的下半块
+
+    def test_not_a_terminal_or_narrow_returns_false(self):
+        from platforms import wechat_login
+        got = []
+        with _TtyStdout(None):                                      # 非终端
+            self.assertFalse(wechat_login._print_qr('x', got.append))
+        with _TtyStdout(10):                                       # 太窄
+            self.assertFalse(wechat_login._print_qr('x', got.append))
+        self.assertEqual([], got)                                  # 两种情况一个字都没写
+
+
+class TestLoginShowsQrInTerminal(unittest.TestCase):
+    """交互模式且终端够宽：二维码直接画在输出里；否则退回只打 URL"""
+
+    QR_OK = {'ret': 0, 'qrcode': 'KEY', 'qrcode_img_content': 'https://example.com/qr/KEY'}
+
+    def _login(self, cols, qr_url=None, encoding=None, interactive=True):
+        """在 cols 列的伪终端上跑一次登录（cols=None 为非终端）；
+        返回 (输出, _http_get_json 替身)"""
+        from platforms import wechat_login
+        qr = dict(self.QR_OK)
+        if qr_url is not None:
+            qr['qrcode_img_content'] = qr_url
+        with _TtyStdout(cols, encoding) as tty, \
+             mock.patch.object(wechat_login, '_http_get_json',
+                               side_effect=[qr, {'status': 'expired'}]) as http, \
+             mock.patch.object(wechat_login, '_try_open_url'), \
+             mock.patch.object(wechat_login.time, 'sleep'):
+            wechat_login.login('http://fake-base', interactive=interactive)
+        return tty.text, http
+
+    def _qr_width(self, qr_url):
+        ok, text = _print_qr_on_tty(qr_url)
+        self.assertTrue(ok)
+        return len(text.splitlines()[0])
+
+    def test_terminal_exactly_as_wide_as_qr_renders_it(self):
+        """终端列数恰好等于二维码宽度也画（边界：>= 而非 >），且画的是完整码图"""
+        url = self.QR_OK['qrcode_img_content']
+        out, _ = self._login(cols=self._qr_width(url))
+        self.assertIn(_print_qr_on_tty(url)[1], out)              # 完整码图，不是零星几个块
+        self.assertIn(url, out)                                    # URL 仍作为兜底给出
+
+    def test_one_column_narrower_than_qr_falls_back(self):
+        """差一列就不画（边界：>= 而非 > 的另一侧）"""
+        url = self.QR_OK['qrcode_img_content']
+        out, _ = self._login(cols=self._qr_width(url) - 1)
+        self.assertNotIn('█', out)
+        self.assertIn(url, out)
+
+    def test_narrow_terminal_falls_back_to_url_only(self):
+        out, _ = self._login(cols=20)
+        self.assertNotIn('█', out)
+        self.assertIn(self.QR_OK['qrcode_img_content'], out)
+
+    def test_not_a_terminal_falls_back_to_url_only(self):
+        """stdout 不是终端（重定向 / CI）：不往文件里画码"""
+        out, _ = self._login(cols=None)
+        self.assertNotIn('█', out)
+        self.assertIn(self.QR_OK['qrcode_img_content'], out)
+
+    def test_unencodable_url_still_shows_url_and_polls(self):
+        """URL 长过二维码容量：编码失败只影响码图，URL 照打、轮询照跑"""
+        url = 'https://example.com/q/' + 'a' * 3000
+        out, http = self._login(cols=200, qr_url=url)
+        self.assertNotIn('█', out)
+        self.assertIn(url, out)
+        self.assertGreaterEqual(http.call_count, 2)              # 走到了轮询
+
+    def test_stdout_cannot_encode_blocks_still_shows_url(self):
+        """stdout 编码表示不了块字符（如 GBK）：退回 URL，登录流程不中断"""
+        url = self.QR_OK['qrcode_img_content']
+        out, http = self._login(cols=200, encoding='gbk')
+        self.assertNotIn('█', out)
+        self.assertIn(url, out)
+        self.assertGreaterEqual(http.call_count, 2)              # 轮询照跑
+
+    def test_non_interactive_never_renders_qr(self):
+        """写日志的模式（adapter fallback）不画二维码"""
+        from platforms import wechat_login
+        import logging
+        records = []
+        handler = logging.Handler()
+        handler.emit = lambda r: records.append(r.getMessage())
+        logger = logging.getLogger('wechat_login_test_noninteractive')
+        logger.setLevel(logging.INFO)
+        with _TtyStdout(200), \
+             mock.patch.object(wechat_login, '_http_get_json',
+                               side_effect=[self.QR_OK, {'status': 'expired'}]), \
+             mock.patch.object(wechat_login, '_try_open_url'), \
+             mock.patch.object(wechat_login.time, 'sleep'), \
+             mock.patch.object(wechat_login, 'logger', logger):
+            logger.addHandler(handler)
+            try:
+                wechat_login.login('http://fake-base', interactive=False)
+            finally:
+                logger.removeHandler(handler)
+        text = '\n'.join(records)
+        self.assertNotIn('█', text)
+        self.assertIn(self.QR_OK['qrcode_img_content'], text)
+
+
 class TestDedupCache(unittest.TestCase):
     def test_same_message_is_dup(self):
         cache = DedupCache()

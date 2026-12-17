@@ -34,6 +34,8 @@ curl -fsSL https://raw.githubusercontent.com/frankie-huang/code-anywhere/main/se
 ./setup.sh restart    # 重启服务
 ./setup.sh status     # 查看状态
 ./setup.sh update     # 更新代码并重启
+./setup.sh check      # 只读检查依赖与 Hook 超时配置
+./setup.sh uninstall  # 卸载：停服务、移除 hook，数据文件逐项询问
 ```
 
 ---

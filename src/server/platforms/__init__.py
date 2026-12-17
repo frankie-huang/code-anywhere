@@ -42,6 +42,11 @@ def get_im_adapter() -> IMAdapter:
     return _adapter
 
 
+def get_initialized_im_adapter() -> Optional[IMAdapter]:
+    """返回已初始化的 IM 平台适配器，尚未初始化时返回 None（供 shutdown 等清理路径使用）"""
+    return _adapter
+
+
 def reset_adapter() -> None:
     """重置单例（供测试切换平台用）"""
     global _adapter

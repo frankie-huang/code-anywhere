@@ -294,8 +294,12 @@ main() {
     FEISHU_WEBHOOK_URL=$(get_config "FEISHU_WEBHOOK_URL" "$FEISHU_WEBHOOK_URL")
     CALLBACK_SERVER_URL=$(get_config "CALLBACK_SERVER_URL" "$CALLBACK_SERVER_URL")
 
-    if [ -z "$FEISHU_WEBHOOK_URL" ]; then
-        print_warning "FEISHU_WEBHOOK_URL 未设置，将回退到终端交互模式"
+    FEISHU_SEND_MODE=$(get_config "FEISHU_SEND_MODE" "webhook")
+    FEISHU_IM_PLATFORM=$(get_config "IM_PLATFORM" "feishu")
+    [ -z "$FEISHU_IM_PLATFORM" ] && FEISHU_IM_PLATFORM="feishu"   # 留空归为 feishu，与 im.sh 平台分发同构
+    if [ "$FEISHU_IM_PLATFORM" = "feishu" ] && [ "$FEISHU_SEND_MODE" != "openapi" ] \
+        && [ -z "$FEISHU_WEBHOOK_URL" ]; then
+        print_warning "非 openapi 模式（$FEISHU_SEND_MODE）下 FEISHU_WEBHOOK_URL 未设置，将回退到终端交互模式"
     fi
 
     if [ -z "$CALLBACK_SERVER_URL" ]; then

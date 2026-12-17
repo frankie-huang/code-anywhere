@@ -316,6 +316,9 @@ FEISHU_VERIFICATION_TOKEN = get_config('FEISHU_VERIFICATION_TOKEN', '')
 # 消息接收者不再通过配置指定，由客户端在请求中通过 owner_id 参数提供
 
 # 发送模式: webhook / openapi
+# 默认 openapi（.env.example 预置）。缺键或空值时兜底 webhook，仅为兼容
+# 未配置该键的旧 .env——webhook 模式退役时连同兜底一并删除。
+# Shell 侧 lib/feishu.sh 各处 get_config 的默认值须与此同步。
 FEISHU_SEND_MODE = get_config('FEISHU_SEND_MODE', 'webhook')
 
 # Callback 服务对外访问地址（用于网关注册）
@@ -369,7 +372,7 @@ else:
 # =============================================================================
 # OpenAPI 模式下的服务模式判断与冲突检测
 # =============================================================================
-IS_CALLBACK_BACKEND = False  # 默认值，webhook 模式或未配置
+IS_CALLBACK_BACKEND = False  # 默认值，webhook 模式或未配置网关地址
 
 if FEISHU_SEND_MODE == 'openapi':
     # 冲突检测：APP 凭据和网关地址不能同时配置。
@@ -447,5 +450,5 @@ FEISHU_GROUP_PREFIX_CHAT_ID = get_config('FEISHU_GROUP_PREFIX_CHAT_ID', 'false')
 # True: 群内所有成员（包括未注册用户）均可对话，消耗 owner 的额度
 FEISHU_GROUP_ALLOW_COWORK = get_config('FEISHU_GROUP_ALLOW_COWORK', 'false').lower() in ('true', '1', 'yes')
 
-# Session 过期天数（统一，不区分 group/非 group）
+# Session 与消息锚点的过期天数（统一，不区分 group/非 group）
 SESSION_EXPIRE_DAYS = get_config_positive_int('SESSION_EXPIRE_DAYS', 30)

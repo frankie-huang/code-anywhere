@@ -130,8 +130,10 @@ def handle_feishu_request(data: dict, skip_token_validation: bool = False) -> Tu
     if event and event.kind == IMEventKind.CHAT_MEMBER:
         return _handle_chat_member_event(event)
 
-    # 未处理的飞书事件类型或其他请求
-    event_type = data.get('header', {}).get('event_type', '')
+    # 未处理的飞书事件类型或其他请求（header 非字典按 {} 读，与 parse_event 的类型收口一致）
+    header = data.get('header')
+    header = header if isinstance(header, dict) else {}
+    event_type = header.get('event_type', '')
     logger.debug(f"[feishu] Unhandled request, event_type={event_type}, data: {json.dumps(data, ensure_ascii=True)}")
     return False, {}
 
@@ -155,9 +157,12 @@ def _verify_token(data: dict) -> bool:
     if not FEISHU_VERIFICATION_TOKEN:
         return True
 
-    # 从 header 提取 token
-    header = data.get('header', {})
-    token = header.get('token', '')
+    # 从 header 提取 token：header 非字典按 {} 读、token 非字符串按空处理——
+    # 伪造报文（如 header 为字符串、token 为列表）在此被拒绝，而不是抛异常
+    header = data.get('header')
+    header = header if isinstance(header, dict) else {}
+    token = header.get('token')
+    token = token if isinstance(token, str) else ''
 
     if not token:
         logger.warning("[feishu] Request missing token in header")

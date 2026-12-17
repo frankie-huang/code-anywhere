@@ -513,9 +513,9 @@ permission.sh SHALL 作为 Claude 和 Codex 的共享权限审批脚本，两种
 
 系统 SHALL 支持通过飞书 OpenAPI 发送消息，作为 Webhook 的替代或补充方式。**分离部署下，消息发送统一通过飞书网关。**
 
-#### Scenario: Webhook 模式（默认）
+#### Scenario: Webhook 模式（遗留，须显式配置 `FEISHU_SEND_MODE=webhook`）
 
-- **GIVEN** 用户配置 `FEISHU_SEND_MODE=webhook` 或未配置该变量
+- **GIVEN** 用户显式配置 `FEISHU_SEND_MODE=webhook`
 - **AND** 未配置 `GATEWAY_URL`
 - **WHEN** 系统需要发送飞书消息
 - **THEN** 使用 `FEISHU_WEBHOOK_URL` 通过 Webhook 发送

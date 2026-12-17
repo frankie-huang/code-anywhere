@@ -1,4 +1,4 @@
-"""setup_init 平台配置测试（PlatformConfigurator 抽取的回归安全网）
+"""setup_platform 平台配置测试（PlatformConfigurator 抽取的回归安全网）
 
 钉住飞书 configurator 的行为契约（策略化是等价搬移，这些用例
 防止搬移引入行为漂移）：
@@ -12,6 +12,8 @@
   扫码失败退出不写 env / runtime 目录固定项目根（与 shell 侧一致）
 """
 
+import contextlib
+import io
 import os
 import sys
 import unittest
@@ -19,10 +21,12 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, 'src'))
+sys.path.insert(0, os.path.join(ROOT, 'src', 'setup'))
 sys.path.insert(0, os.path.join(ROOT, 'src', 'server'))
 
-import setup_init  # noqa: E402
+import setup_common  # noqa: E402
+import setup_env  # noqa: E402
+import setup_platform  # noqa: E402
 
 
 class _CfgDeps:
@@ -35,10 +39,10 @@ class _CfgDeps:
         self.deps.check_lark_oapi.return_value = True
 
     def feishu_cfg(self):
-        return setup_init.FeishuConfigurator(self.env, self.deps, '.')
+        return setup_platform.FeishuConfigurator(self.env, self.deps, '.')
 
     def wechat_cfg(self):
-        return setup_init.WeChatConfigurator(self.env, self.deps, '.')
+        return setup_platform.WeChatConfigurator(self.env, self.deps, '.')
 
 
 class TestFeishuConnection(unittest.TestCase):
@@ -57,15 +61,15 @@ class TestFeishuConnection(unittest.TestCase):
                      or env_get.get('FEISHU_GATEWAY_URL', ''))
         cfg = self.deps_stub.feishu_cfg()
         cfg.has_lark_oapi = has_lark_oapi
-        with mock.patch.object(setup_init.TerminalUI, 'print_section'), \
-             mock.patch.object(setup_init.TerminalUI, 'select_option',
+        with mock.patch.object(setup_common.TerminalUI, 'print_section'), \
+             mock.patch.object(setup_common.TerminalUI, 'select_option',
                                side_effect=select_returns), \
-             mock.patch.object(setup_init.TerminalUI, 'input_or_keep',
+             mock.patch.object(setup_common.TerminalUI, 'input_or_keep',
                                return_value='INPUT'), \
-             mock.patch.object(setup_init.TerminalUI, 'select_action_or_exit'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_section'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_info'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_success'):
+             mock.patch.object(setup_common.TerminalUI, 'select_action_or_exit'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_section'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_info'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_success'):
             cfg.configure_connection()
         return env.set.call_args_list
 
@@ -110,9 +114,9 @@ class TestFeishuOwnerIdentity(unittest.TestCase):
         self.deps_stub = _CfgDeps()
 
     def _run(self, required, owner_value='u_frank'):
-        with mock.patch.object(setup_init.TerminalUI, 'print_section'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_info'), \
-             mock.patch.object(setup_init.TerminalUI, 'input_or_keep',
+        with mock.patch.object(setup_common.TerminalUI, 'print_section'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_info'), \
+             mock.patch.object(setup_common.TerminalUI, 'input_or_keep',
                                return_value=owner_value) as iok:
             cfg = self.deps_stub.feishu_cfg()
             cfg.deploy_idx = 1 if required else 0
@@ -122,19 +126,19 @@ class TestFeishuOwnerIdentity(unittest.TestCase):
     def test_standalone_owner_optional(self):
         """单机（纯网关可行）：owner 非必填"""
         iok = self._run(required=False)
-        self.assertFalse(iok.call_args.kwargs.get('required', False))
+        self.assertFalse(iok.call_args[1].get('required', False))
 
     def test_separate_owner_required(self):
         """分离部署：owner 必填"""
         iok = self._run(required=True)
-        self.assertTrue(iok.call_args.kwargs.get('required'))
+        self.assertTrue(iok.call_args[1].get('required'))
 
     def test_owner_id_format_validated(self):
         """open_id（ou_ 前缀）被校验拒绝——须 user_id 格式"""
-        with mock.patch.object(setup_init.TerminalUI, 'print_section'), \
-             mock.patch.object(setup_init.TerminalUI, 'input_or_keep') as iok:
+        with mock.patch.object(setup_common.TerminalUI, 'print_section'), \
+             mock.patch.object(setup_common.TerminalUI, 'input_or_keep') as iok:
             self.deps_stub.feishu_cfg().configure_identity()
-        validate = iok.call_args.kwargs.get('validate')
+        validate = iok.call_args[1].get('validate')
         self.assertTrue(callable(validate))
         self.assertIsNotNone(validate('ou_xxx'))   # 拒绝
         self.assertIsNone(validate('u_frank'))      # 通过
@@ -171,20 +175,20 @@ class TestWeChatLogin(unittest.TestCase):
         fake_store = mock.MagicMock()
         with mock.patch('platforms.wechat_login.login',
                         return_value=login_returns), \
-             mock.patch.object(setup_init.TerminalUI, 'print_section'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_section'), \
              mock.patch('stores.wechat_token_store.WeChatTokenStore.initialize',
                         return_value=fake_store), \
-             mock.patch.object(setup_init.WeChatConfigurator,
+             mock.patch.object(setup_platform.WeChatConfigurator,
                                '_read_token_record',
                                return_value=existing), \
-             mock.patch.object(setup_init.TerminalUI, 'select_option',
+             mock.patch.object(setup_common.TerminalUI, 'select_option',
                                side_effect=[0, keep]), \
-             mock.patch.object(setup_init.TerminalUI, 'input_or_keep',
+             mock.patch.object(setup_common.TerminalUI, 'input_or_keep',
                                return_value=''), \
-             mock.patch.object(setup_init.TerminalUI, 'select_action_or_exit'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_info'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_success'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_error'):
+             mock.patch.object(setup_common.TerminalUI, 'select_action_or_exit'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_info'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_success'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_error'):
             self.cfg = self.deps_stub.wechat_cfg()
             self.cfg.configure_connection()
         return fake_store
@@ -198,10 +202,10 @@ class TestWeChatLogin(unittest.TestCase):
                         return_value=fake_binding), \
              mock.patch('stores.auth_token_store.AuthTokenStore.initialize',
                         return_value=fake_auth), \
-             mock.patch.object(setup_init.TerminalUI, 'print_info'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_error',
+             mock.patch.object(setup_common.TerminalUI, 'print_info'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_error',
                                side_effect=self._error_texts.append), \
-             mock.patch.object(setup_init.TerminalUI, 'print_warning'):
+             mock.patch.object(setup_common.TerminalUI, 'print_warning'):
             return self.cfg.finalize()
 
     def test_separate_deploy_writes_gateway_url(self):
@@ -211,16 +215,16 @@ class TestWeChatLogin(unittest.TestCase):
         env.get_gateway_url.side_effect = lambda: ''
         with mock.patch('platforms.wechat_login.login',
                         return_value=('t', 'o')), \
-             mock.patch.object(setup_init.WeChatConfigurator,
+             mock.patch.object(setup_platform.WeChatConfigurator,
                                '_read_token_record', return_value=None), \
-             mock.patch.object(setup_init.TerminalUI, 'print_section'), \
-             mock.patch.object(setup_init.TerminalUI, 'select_option',
+             mock.patch.object(setup_common.TerminalUI, 'print_section'), \
+             mock.patch.object(setup_common.TerminalUI, 'select_option',
                                return_value=1), \
-             mock.patch.object(setup_init.TerminalUI, 'input_or_keep',
+             mock.patch.object(setup_common.TerminalUI, 'input_or_keep',
                                return_value='ws://gw:8080'), \
-             mock.patch.object(setup_init.TerminalUI, 'select_action_or_exit'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_info'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_success'):
+             mock.patch.object(setup_common.TerminalUI, 'select_action_or_exit'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_info'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_success'):
             self.deps_stub.wechat_cfg().configure_connection()
         calls = env.set.call_args_list
         self.assertIn(mock.call('GATEWAY_URL', 'ws://gw:8080'), calls)
@@ -238,20 +242,20 @@ class TestWeChatLogin(unittest.TestCase):
                      or env_get.get('FEISHU_GATEWAY_URL', ''))
         with mock.patch('platforms.wechat_login.login',
                         return_value=('t', 'o')), \
-             mock.patch.object(setup_init.WeChatConfigurator,
+             mock.patch.object(setup_platform.WeChatConfigurator,
                                '_read_token_record', return_value=None), \
-             mock.patch.object(setup_init.TerminalUI, 'print_section'), \
-             mock.patch.object(setup_init.TerminalUI, 'select_option',
+             mock.patch.object(setup_common.TerminalUI, 'print_section'), \
+             mock.patch.object(setup_common.TerminalUI, 'select_option',
                                return_value=1) as sel, \
-             mock.patch.object(setup_init.TerminalUI, 'input_or_keep',
+             mock.patch.object(setup_common.TerminalUI, 'input_or_keep',
                                return_value='ws://new-gw') as iok, \
-             mock.patch.object(setup_init.TerminalUI, 'select_action_or_exit'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_info'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_success'):
+             mock.patch.object(setup_common.TerminalUI, 'select_action_or_exit'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_info'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_success'):
             self.deps_stub.wechat_cfg().configure_connection()
-        self.assertEqual(sel.call_args.kwargs.get('default'), 1)   # 默认分离
-        self.assertEqual(iok.call_args.kwargs.get('existing'), 'ws://old-gw')
-        self.assertTrue(iok.call_args.kwargs.get('required'))
+        self.assertEqual(sel.call_args[1].get('default'), 1)   # 默认分离
+        self.assertEqual(iok.call_args[1].get('existing'), 'ws://old-gw')
+        self.assertTrue(iok.call_args[1].get('required'))
         calls = env.set.call_args_list
         self.assertIn(mock.call('GATEWAY_URL', 'ws://new-gw'), calls)
         self.assertIn(mock.call('FEISHU_GATEWAY_URL', ''), calls)
@@ -263,18 +267,18 @@ class TestWeChatLogin(unittest.TestCase):
         env.get_gateway_url.side_effect = lambda: ''
         with mock.patch('platforms.wechat_login.login',
                         return_value=('t', 'o')), \
-             mock.patch.object(setup_init.WeChatConfigurator,
+             mock.patch.object(setup_platform.WeChatConfigurator,
                                '_read_token_record', return_value=None), \
-             mock.patch.object(setup_init.TerminalUI, 'print_section'), \
-             mock.patch.object(setup_init.TerminalUI, 'select_option',
+             mock.patch.object(setup_common.TerminalUI, 'print_section'), \
+             mock.patch.object(setup_common.TerminalUI, 'select_option',
                                return_value=1), \
-             mock.patch.object(setup_init.TerminalUI, 'input_or_keep',
+             mock.patch.object(setup_common.TerminalUI, 'input_or_keep',
                                return_value='ws://gw') as iok, \
-             mock.patch.object(setup_init.TerminalUI, 'select_action_or_exit'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_info'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_success'):
+             mock.patch.object(setup_common.TerminalUI, 'select_action_or_exit'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_info'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_success'):
             self.deps_stub.wechat_cfg().configure_connection()
-        validate = iok.call_args.kwargs.get('validate')
+        validate = iok.call_args[1].get('validate')
         self.assertTrue(callable(validate))
         self.assertIsNone(validate('ws://gw'))          # 合法
         self.assertIsNotNone(validate('ftp://gw'))      # 非法协议
@@ -291,16 +295,16 @@ class TestWeChatLogin(unittest.TestCase):
         with mock.patch('platforms.wechat_login.login',
                         return_value=('tok-1', 'owner-1')), \
              mock.patch('stores.wechat_token_store.WeChatTokenStore.initialize'), \
-             mock.patch.object(setup_init.WeChatConfigurator,
+             mock.patch.object(setup_platform.WeChatConfigurator,
                                '_read_token_record', return_value=None), \
-             mock.patch.object(setup_init.TerminalUI, 'select_option',
+             mock.patch.object(setup_common.TerminalUI, 'select_option',
                                return_value=0), \
-             mock.patch.object(setup_init.TerminalUI, 'input_or_keep',
+             mock.patch.object(setup_common.TerminalUI, 'input_or_keep',
                                return_value=''), \
-             mock.patch.object(setup_init.TerminalUI, 'print_section'), \
-             mock.patch.object(setup_init.TerminalUI, 'select_action_or_exit'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_info'), \
-             mock.patch.object(setup_init.TerminalUI, 'print_success'):
+             mock.patch.object(setup_common.TerminalUI, 'print_section'), \
+             mock.patch.object(setup_common.TerminalUI, 'select_action_or_exit'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_info'), \
+             mock.patch.object(setup_common.TerminalUI, 'print_success'):
             self.deps_stub.wechat_cfg().configure_connection()
         calls = env.set.call_args_list
         self.assertIn(mock.call('GATEWAY_URL', ''), calls)
@@ -310,7 +314,7 @@ class TestWeChatLogin(unittest.TestCase):
         """token 文件读取异常（含非 UTF-8 编码错误）按无登录处理——
         向导引导重扫，不崩（store 不做此容错，见 _read_token_record）"""
         cfg = self.deps_stub.wechat_cfg()
-        with mock.patch('setup_init.atomic_load_json',
+        with mock.patch('setup_platform.atomic_load_json',
                         side_effect=UnicodeDecodeError(
                             'utf-8', b'', 0, 1, 'bad')):
             self.assertIsNone(cfg._read_token_record())
@@ -351,7 +355,7 @@ class TestWeChatLogin(unittest.TestCase):
         errs = []
         with mock.patch('stores.wechat_token_store.WeChatTokenStore.initialize',
                         side_effect=PermissionError('denied')), \
-             mock.patch.object(setup_init.TerminalUI, 'print_error',
+             mock.patch.object(setup_common.TerminalUI, 'print_error',
                                side_effect=errs.append):
             with self.assertRaises(SystemExit):
                 self.cfg.finalize()
@@ -370,7 +374,8 @@ class TestDefaultChatDirStep(unittest.TestCase):
     """向导《会话设置》环节的默认目录步骤：DEFAULT_CHAT_DIR 写入 .env（可选，绝对路径）"""
 
     def _run(self, iok_return):
-        from setup_init import SetupInit, TerminalUI
+        from setup_common import TerminalUI
+        from setup_init import SetupInit
         init = SetupInit.__new__(SetupInit)   # 绕过 __init__，单测只挂 env
         init.env = mock.MagicMock()
         init.env.get.return_value = ''   # 平台/模式为空：FOLLOW_THREAD 条件不触发
@@ -395,7 +400,8 @@ class TestDefaultChatDirStep(unittest.TestCase):
     def test_relative_path_rejected_by_validator(self):
         """相对路径被校验拒绝（须绝对路径——服务进程的 cwd 与用户终端不同，
         相对路径会落到不可预期的位置）"""
-        from setup_init import SetupInit, TerminalUI
+        from setup_common import TerminalUI
+        from setup_init import SetupInit
         init = SetupInit.__new__(SetupInit)
         init.env = mock.MagicMock()
         init.env.get.return_value = ''
@@ -415,7 +421,9 @@ class TestDefaultChatDirStep(unittest.TestCase):
         目录写入必须先于模式选择——configurator 的 thread 分支读 env 的
         DEFAULT_CHAT_DIR（真实 FeishuConfigurator——platform_cfg 用 mock
         会连这个分支一起 mock 掉）"""
-        from setup_init import SetupInit, TerminalUI, FeishuConfigurator
+        from setup_common import TerminalUI
+        from setup_init import SetupInit
+        from setup_platform import FeishuConfigurator
         init = SetupInit.__new__(SetupInit)
         # env.get/set 共用一个字典：主流程写入后 configurator 才能读到，
         # 顺序颠倒则 thread 分支读到空、话题跟随不弹出、断言失败
@@ -437,6 +445,66 @@ class TestDefaultChatDirStep(unittest.TestCase):
         self.assertEqual(sel.call_count, 2)
         self.assertEqual(store.get('DEFAULT_CHAT_FOLLOW_THREAD'), 'false')
 
+
+class TestHookConfigureFailure(unittest.TestCase):
+    """向导第 10 步：configure 失败即以退出码 1 中止，不启动服务（否则 hook 没装上
+    却打印「初始化完成」）；失败不会被另一个 Agent 的成功掩盖"""
+
+    def _run(self, configure_results):
+        """以全替身驱动 run()。返回 (向导实例, 各配置器的 mock, 退出码或 None)：
+        configure 失败时 run() 内部的 sys.exit 被捕获并折成退出码，实例留给用例断言
+        第 11 步是否发生"""
+        from setup_common import TerminalUI
+        from setup_init import SetupInit
+        init = SetupInit.__new__(SetupInit)   # 绕过 __init__：不触碰真实的 .env 与服务
+        init.env = mock.MagicMock()
+        init.env.get.return_value = '600'
+        init.service = mock.MagicMock()
+        init.service.get_state.return_value = {}
+        init.service.restart.return_value = True
+        init.service.setup_script = '/tmp/x/setup.sh'
+        init.deps = mock.MagicMock()
+        init.deps.check_all.return_value = True
+        init.enabled_agents = ['claude', 'codex']   # 与 configurators 的数量对应
+        configurators = []
+        for result in configure_results:
+            configurator = mock.MagicMock()
+            configurator.configure.return_value = result
+            configurators.append(configurator)
+        init._get_hook_configurators = lambda: configurators
+        exit_code = None
+        with contextlib.ExitStack() as stack:
+            for name in ('print_banner', 'print_section', 'print_success', 'print_text',
+                         'print_dim', 'print_warning', 'print_error'):
+                stack.enter_context(mock.patch.object(TerminalUI, name))
+            stack.enter_context(mock.patch.object(
+                TerminalUI, 'select_action_or_exit', return_value=0))
+            # 第 1-6 步与第 8 步整步替身：本用例只关心第 10、11 步的衔接
+            for name in ('_configure_im_platform', '_configure_platform_connection',
+                         '_configure_platform_identity', '_configure_callback_service',
+                         '_configure_session_settings', '_configure_agent_commands',
+                         '_finalize_platform', '_install_platform_sdk'):
+                stack.enter_context(mock.patch.object(SetupInit, name))
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    init.run()
+                except SystemExit as e:
+                    exit_code = e.code
+        return init, configurators, exit_code
+
+    def test_configure_failure_aborts_before_service_start(self):
+        """第二个 Agent 配置失败：退出码 1，服务不启动；第一个配置器照常被调用（互不短路）"""
+        init, configurators, exit_code = self._run([True, False])
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(init.service.restart.call_count, 0)
+        self.assertEqual([c.configure.call_count for c in configurators], [1, 1])
+
+    def test_all_configured_starts_service(self):
+        init, configurators, exit_code = self._run([True, True])
+        self.assertIsNone(exit_code)
+        self.assertEqual([c.configure.call_count for c in configurators], [1, 1])
+        init.service.restart.assert_called_once_with()
+
 class TestEnvManagerAtomicSave(unittest.TestCase):
     """.env 原子写：往返一致、失败抛错（静默失败会让服务带旧配置重启）"""
 
@@ -449,10 +517,10 @@ class TestEnvManagerAtomicSave(unittest.TestCase):
         shutil.rmtree(self._dir, ignore_errors=True)
 
     def test_save_roundtrip_no_tmp_left(self):
-        env = setup_init.EnvManager(os.path.join(self._dir, '.env'))
+        env = setup_env.EnvManager(os.path.join(self._dir, '.env'))
         env.content = 'IM_PLATFORM=wechat\nWECHAT_OWNER_ID=o1\n'
         env.save()
-        env2 = setup_init.EnvManager(os.path.join(self._dir, '.env'))
+        env2 = setup_env.EnvManager(os.path.join(self._dir, '.env'))
         env2.load()
         self.assertEqual(env2.content, env.content)
         self.assertEqual([n for n in os.listdir(self._dir)
@@ -462,7 +530,7 @@ class TestEnvManagerAtomicSave(unittest.TestCase):
         blocker = os.path.join(self._dir, 'blocker')
         with open(blocker, 'w'):
             pass   # 同名文件挡住 makedirs
-        env = setup_init.EnvManager(os.path.join(blocker, 'sub', '.env'))
+        env = setup_env.EnvManager(os.path.join(blocker, 'sub', '.env'))
         with self.assertRaises(OSError):
             env.save()
 

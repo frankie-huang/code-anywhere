@@ -290,8 +290,8 @@ card=$(render_template "permission-card.json" \
 
 **降级处理**:
 - 系统会自动发送降级文本通知
-- 检查 `FEISHU_WEBHOOK_URL` 环境变量
-- 验证网络连接和 Webhook URL 有效性
+- Webhook 模式：检查 `FEISHU_WEBHOOK_URL` 环境变量，验证网络连接和 URL 有效性
+- OpenAPI 模式：单机部署检查 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 配置与服务在线状态；分离部署的 Callback 侧检查 `GATEWAY_URL` 与网关连通性（应用凭证在网关侧配置，Callback 侧无需也不应填写）
 
 ## 调试技巧
 

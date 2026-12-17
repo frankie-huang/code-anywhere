@@ -34,9 +34,9 @@
 #### Scenario: 源代码入口脚本位置
 - Given 需要查找项目入口脚本
 - When 查看 `src/` 目录
-- Then 入口脚本位于 `src/` 一级目录：
-  - `src/hook-router.sh`（统一 Hook 入口）
-  - `src/start-server.sh`（服务启动入口）
+- Then 入口脚本位于：
+  - `src/hook-router.sh`（统一 Hook 入口；须留在 `src/` 一级目录——已安装用户的 Agent 配置指向该绝对路径，不可移动）
+  - `src/setup/start-server.sh`（服务启停入口；日常经 `./setup.sh start|stop|restart|status|state` 代理调用）
 
 #### Scenario: 源代码子目录组织
 - Given `src/` 目录
@@ -45,6 +45,7 @@
   - `src/hooks/`（Hook 处理逻辑）
   - `src/lib/`（Shell 函数库）
   - `src/server/`（Python 回调服务）
+  - `src/setup/`（安装 / 服务管理脚本）
   - `src/shared/`（跨语言共享资源）
   - `src/config/`（配置文件）
   - `src/templates/`（模板文件）
@@ -79,7 +80,7 @@ Claude Code Hook MUST 使用统一的路由脚本作为入口，根据事件类�
 #### Scenario: 服务端启动脚本
 - Given 需要启动回调服务器
 - When 执行启动命令
-- Then 使用 `src/start-server.sh` 脚本
+- Then 经 `./setup.sh start` 启动（代理 `src/setup/start-server.sh`）
 
 #### Scenario: 服务端主程序
 - Given `src/server/` 目录
@@ -184,7 +185,15 @@ code-anywhere/
 │
 ├── src/                          # 源代码目录
 │   ├── hook-router.sh            # 统一 Hook 入口（配置到 Claude Code）
-│   ├── start-server.sh           # 服务启动入口
+│   ├── setup/                    # 安装 / 服务管理脚本
+│   │   ├── setup_common.py       # 安装 / 卸载 / 检查入口共用组件（终端交互 / Hook 配置 / 服务管理）
+│   │   ├── setup_deps.py         # 依赖检测（DependencyChecker）
+│   │   ├── setup_env.py          # .env 读写（EnvManager）
+│   │   ├── setup_platform.py     # IM 平台特有配置的策略类（飞书 / 微信）
+│   │   ├── setup_init.py         # init 交互式初始化
+│   │   ├── setup_check.py        # check 只读环境检查
+│   │   ├── setup_uninstall.py    # uninstall 交互式卸载
+│   │   └── start-server.sh       # 服务启动入口
 │   │
 │   ├── hooks/                    # Hook 处理逻辑
 │   │   ├── permission.sh         # 权限请求处理

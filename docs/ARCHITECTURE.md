@@ -117,7 +117,15 @@ elif 无 owner_id（adapter.get_owner_id()）:
 ```
 src/
 ├── hook-router.sh              # 入口：统一路由
-├── setup_init.py               #   init 交互式初始化（setup.sh init 调用）
+├── setup/                      # 安装 / 服务管理脚本
+│   ├── setup_common.py         #   安装 / 卸载 / 检查共用组件（终端交互 / Hook 配置 / 服务管理）
+│   ├── setup_deps.py           #   依赖检测（DependencyChecker）
+│   ├── setup_env.py            #   .env 读写（EnvManager）
+│   ├── setup_platform.py       #   IM 平台特有配置的策略类（飞书 / 微信）
+│   ├── setup_init.py           #   init 交互式初始化（setup.sh init 调用）
+│   ├── setup_check.py          #   check 只读环境检查（setup.sh check 调用）
+│   ├── setup_uninstall.py      #   uninstall 交互式卸载（setup.sh uninstall 调用）
+│   └── start-server.sh         #   后端启动脚本
 ├── hooks/                      # Hook 处理层（事件处理器）
 │   ├── permission.sh           #   权限请求 → 飞书卡片 + Socket 等待
 │   ├── stop.sh                 #   会话停止 → 飞书通知 + 会话继续
@@ -185,7 +193,8 @@ src/
 │   │   ├── wechat_dispatch.py  #     消息编排协调器（单点分发 + 流回收投递）
 │   │   ├── wechat_ilink_client.py #  iLink 协议纯工具集（HTTP/分片/去重/解析）
 │   │   ├── wechat_reply_quota.py #  回复配额影子计数（达上限提醒先行/入站重置）
-│   │   ├── wechat_login.py   #     微信扫码登录状态机（setup_init 共用）
+│   │   ├── qrcodegen.py        #     QR Code 编码器（Nayuki qrcodegen 1.8.0 内嵌，仅改 3.6 兼容注解；仅 wechat_login 使用）
+│   │   ├── wechat_login.py   #     微信扫码登录状态机（仅 setup_platform 使用）
 │   │   └── __init__.py         #     工厂（get_im_adapter，按 IM_PLATFORM 实例化）
 │   ├── services/               #   业务逻辑层
 │   │   ├── request_manager.py  #     权限请求生命周期管理
@@ -236,8 +245,7 @@ src/
 │   └── ask_question.py         #   AskUserQuestion 解析（平台无关）
 ├── templates/feishu/           # 飞书卡片 JSON 模板
 ├── templates/wechat/           # 微信文本模板
-├── config/tools.json           # 工具元数据配置
-└── start-server.sh             # 后端启动脚本
+└── config/tools.json           # 工具元数据配置
 ```
 
 ### 2.2 依赖方向（强制）

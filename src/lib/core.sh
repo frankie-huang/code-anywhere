@@ -53,12 +53,13 @@
 # 输出：项目根目录的绝对路径
 #
 # 实现原理：
-#   1. 使用 readlink -f 解析软链接，获取真实文件路径
+#   1. 解析脚本真实路径（readlink -f，macOS 12.3 前回退 realpath / python3，
+#      都没有时原样返回调用路径——非软链调用仍能解析）
 #   2. 从 src/lib/core.sh 向上两级到达项目根目录
 # -----------------------------------------------------------------------------
 get_project_root() {
     local real_lib_dir
-    real_lib_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+    real_lib_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || realpath "${BASH_SOURCE[0]}" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")"
     # 从 src/lib/ 向上两级到项目根目录
     printf '%s' "$(cd "${real_lib_dir}/../.." && pwd)"
 }

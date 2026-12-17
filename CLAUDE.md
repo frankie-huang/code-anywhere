@@ -65,6 +65,7 @@ Agent 触发 Hook 事件 → src/hook-router.sh（统一入口）
 - `/cb/*` — 回调侧接口（决策下发、会话管理、Agent 启动/继续）
 - GET `/allow|always|deny|interrupt` — 权限决策回调
 - GET `/ws/tunnel` — WebSocket 隧道入口
+- GET `/health` — 健康检查（本机直连时附带 pid，启动脚本据此确认就绪）
 
 **核心服务**（`services/` 下单例）：
 - `request_manager.py` — 待处理权限请求注册表（request_id → socket 连接）
@@ -125,6 +126,7 @@ Agent 触发 Hook 事件 → src/hook-router.sh（统一入口）
 ./setup.sh status                  # 查看服务状态
 ./setup.sh state                   # JSON 格式输出状态（供脚本使用）
 ./setup.sh update                  # 拉取最新代码并重启
+./setup.sh check                   # 只读检查依赖与 Hook 超时配置（不改任何文件）
 ```
 
 ### 安装与卸载
@@ -134,6 +136,7 @@ Agent 触发 Hook 事件 → src/hook-router.sh（统一入口）
 ./install.sh --check               # 仅检查依赖（不写入）
 ./install.sh --uninstall           # 卸载 hooks 并清理
 ./install.sh --clean-cache         # 清理 Python __pycache__
+./setup.sh uninstall               # 交互式卸载：停服务、移除 hook，数据文件逐项询问
 ```
 
 ### 测试
@@ -151,12 +154,6 @@ python3 -m unittest tests.test_directory_store_recursive -v
 ```
 
 集成测试前需先启动服务（`./setup.sh start`）。详细测试场景见 `tests/integration/SCENARIOS.md`。
-
-### 直接管理服务进程
-
-```bash
-./src/start-server.sh start|stop|restart|status|state
-```
 
 ## 开发工作流
 

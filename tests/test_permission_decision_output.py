@@ -59,7 +59,7 @@ def _extract_function(script, name):
     """按函数名提取定义，到独占一行的顶格 } 结束（函数体内的 } 都带缩进
     或跟有其他字符，不会独占一行）
     """
-    with open(script) as f:
+    with open(script, encoding='utf-8') as f:
         text = f.read()
     # 正则含 { }，f-string 需写成 {{ 与 \}}，拼接更直白
     match = re.search('^' + re.escape(name) + r'\(\) \{\n.*?^\}[ \t]*$',
@@ -70,7 +70,7 @@ def _extract_function(script, name):
 
 def _extract_block(pattern):
     """按正则提取 run_interactive_mode 内的一段决策输出片段"""
-    with open(SCRIPT) as f:
+    with open(SCRIPT, encoding='utf-8') as f:
         text = f.read()
     match = re.search(pattern, text, re.S | re.M)
     assert match, 'block not found: ' + pattern
@@ -78,10 +78,14 @@ def _extract_block(pattern):
 
 
 def _run_bash(code, env, argv=()):
-    """bash -c 执行注入片段，argv 作为 "$@" 传入"""
-    return subprocess.run(
-        ['/bin/bash', '-c', code, 'test'] + list(argv), cwd=ROOT, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    """bash -s 执行注入片段，argv 作为 "$@" 传入。片段含中文注释，经 stdin
+    以 UTF-8 喂入——C locale 下 argv 按 ASCII 编码会崩；输出手动解码"""
+    result = subprocess.run(
+        ['/bin/bash', '-s'] + list(argv), input=code.encode('utf-8'),
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result.stdout = result.stdout.decode('utf-8', 'replace')
+    result.stderr = result.stderr.decode('utf-8', 'replace')
+    return result
 
 
 def _run_call_site(pattern, env_overrides):
@@ -89,7 +93,7 @@ def _run_call_site(pattern, env_overrides):
     父环境的 RESPONSE_* 一律剔除（防宿主 shell 残留污染断言）"""
     env = {k: v for k, v in os.environ.items() if not k.startswith('RESPONSE_')}
     env.update(FAKE_INPUT=FAKE_INPUT, INPUT=FAKE_INPUT,
-               RESPONSE_MESSAGE='拒绝原因', RESPONSE_INTERRUPT='false')
+               RESPONSE_MESSAGE='deny-reason', RESPONSE_INTERRUPT='false')
     env.update(env_overrides)
     code = (CALL_SITE_PRELUDE + '_block() {\n' + _extract_block(pattern)
             + '\n}\n_block\n')
@@ -172,12 +176,12 @@ class TestParseSocketResponse(unittest.TestCase):
 
     def test_message_and_interrupt_extracted(self):
         """deny 的 message 与 interrupt 各落到自己的变量"""
-        response = ('{"behavior": "deny", "message": "用户拒绝", '
+        response = ('{"behavior": "deny", "message": "rejected", '
                     '"interrupt": true}')
         for parser in self._full_parsers():
             with self.subTest(parser=parser):
                 values = self._parse(parser, response)
-                self.assertEqual(values[:4], ['true', 'deny', '用户拒绝', 'true'])
+                self.assertEqual(values[:4], ['true', 'deny', 'rejected', 'true'])
 
 
 class TestDecisionOutput(unittest.TestCase):
@@ -245,15 +249,15 @@ class TestDecisionOutput(unittest.TestCase):
 
     def test_deny_with_interrupt(self):
         self.assertEqual(
-            self._stdout(behavior='deny', message='用户拒绝', interrupt='true'),
+            self._stdout(behavior='deny', message='rejected', interrupt='true'),
             self._ENVELOPE_HEAD
-            + '{"behavior": "deny", "message": "用户拒绝", "interrupt": true}}}\n')
+            + '{"behavior": "deny", "message": "rejected", "interrupt": true}}}\n')
 
     def test_plain_deny(self):
         self.assertEqual(
-            self._stdout(behavior='deny', message='用户拒绝'),
+            self._stdout(behavior='deny', message='rejected'),
             self._ENVELOPE_HEAD
-            + '{"behavior": "deny", "message": "用户拒绝"}}}\n')
+            + '{"behavior": "deny", "message": "rejected"}}}\n')
 
     def test_deny_omits_allow_only_fields(self):
         """deny 只带 message：updatedInput / updatedPermissions 是 allow 专属"""
@@ -279,9 +283,9 @@ class TestDecisionOutput(unittest.TestCase):
     def test_codex_deny_keeps_message(self):
         """Codex deny：message 保留，interrupt 丢弃"""
         self.assertEqual(
-            self._decision(behavior='deny', message='拒绝', interrupt='true',
+            self._decision(behavior='deny', message='denied', interrupt='true',
                            agent_type='codex'),
-            {'behavior': 'deny', 'message': '拒绝'})
+            {'behavior': 'deny', 'message': 'denied'})
 
     def test_shell_metacharacters_in_updated_input_pass_through(self):
         """updated_input 含 $ / 反引号 / 转义引号（问卷自定义输入可能带）：
@@ -303,16 +307,16 @@ class TestExitPlanModeCallSite(unittest.TestCase):
 
     def test_always_allow_passes_permissions_and_tool_input(self):
         self.assertEqual(self._run('ExitPlanMode', PERMS),
-                         '5|allow|拒绝原因|false|' + PERMS + '|{"plan": "x"}\n')
+                         '5|allow|deny-reason|false|' + PERMS + '|{"plan": "x"}\n')
 
     def test_plain_allow_passes_tool_input_only(self):
         self.assertEqual(self._run('ExitPlanMode', ''),
-                         '5|allow|拒绝原因|false||{"plan": "x"}\n')
+                         '5|allow|deny-reason|false||{"plan": "x"}\n')
 
     def test_other_tool_passes_empty_input(self):
         """非 ExitPlanMode：第五参为空（输出函数不带 updatedInput 字段）"""
         self.assertEqual(self._run('Bash', PERMS),
-                         '5|allow|拒绝原因|false|' + PERMS + '|\n')
+                         '5|allow|deny-reason|false|' + PERMS + '|\n')
 
 
 class TestAskUserQuestionCallSite(unittest.TestCase):
@@ -326,12 +330,12 @@ class TestAskUserQuestionCallSite(unittest.TestCase):
 
     def test_answer_and_permissions_passed(self):
         self.assertEqual(self._run('{"a": 1}', PERMS),
-                         '5|allow|拒绝原因|false|' + PERMS + '|{"a": 1}\n')
+                         '5|allow|deny-reason|false|' + PERMS + '|{"a": 1}\n')
 
     def test_no_answer_passes_empty_input(self):
         """无回答：第五参为空（输出函数不带 updatedInput 字段）"""
         self.assertEqual(self._run('', PERMS),
-                         '5|allow|拒绝原因|false|' + PERMS + '|\n')
+                         '5|allow|deny-reason|false|' + PERMS + '|\n')
 
 
 if __name__ == '__main__':

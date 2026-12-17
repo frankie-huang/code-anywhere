@@ -124,7 +124,7 @@ def _own_hook_router() -> str:
 def _path_is_own_router(path: str, own_real: str) -> bool:
     """路径是否指向本部署 router（expanduser + realpath 后与 own_real 等值）
 
-    与安装器（setup_init.py）同一套路径规范化。
+    与安装器（setup_common.py）同一套路径规范化。
     """
     try:
         return os.path.realpath(os.path.expanduser(path)) == own_real

@@ -597,7 +597,7 @@ uninstall() {
 
     # --- 1. 停止服务 ---
     print_section "停止服务"
-    local server_script="${SCRIPT_DIR}/src/start-server.sh"
+    local server_script="${SCRIPT_DIR}/src/setup/start-server.sh"
     if [ -x "$server_script" ]; then
         "$server_script" stop || print_warning "服务停止失败，继续卸载"
     else
@@ -806,7 +806,7 @@ main() {
                 echo -e "     ${YELLOW}vim .env${NC}"
                 echo ""
                 echo "  2. 启动回调服务："
-                echo -e "     ${YELLOW}./src/start-server.sh${NC}"
+                echo -e "     ${YELLOW}./setup.sh start${NC}"
                 echo ""
                 echo "  3. 使用已配置的 Agent，权限请求将发送到飞书"
                 echo ""

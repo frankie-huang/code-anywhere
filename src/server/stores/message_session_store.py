@@ -1,11 +1,13 @@
 """Message-Session 映射存储
 
 归属端: 网关
-使用方: handlers/feishu（/gw/feishu/send 出站落锚点）、handlers/wechat
+使用方: handlers/feishu（/gw/feishu/send 出站落锚点与 reply_to 归属校验）、
+        services/session_facade（会话定位）、handlers/wechat
         （/gw/wechat/send 出站落锚点与题目持久化）、wechat_adapter 的
-        parse_event（入站引用锚点路由查询，D4c）
+        _parse_message（入站引用锚点路由，D4c）
 
 维护消息锚点 → session 信息的映射，用于将用户回复路由到正确的 Callback 后端；
+锚点被 get 命中即续期，各读取方无需分别处理。
 微信侧另存问卷题目结构（见类 docstring）。
 Callback 后端的路由和逻辑不应直接调用此 Store。
 """
@@ -24,8 +26,11 @@ class MessageSessionStore(JsonStore):
 
     key 不透明，由调用方决定：飞书用平台 message_id；微信拼
     "{owner_id}:{message_id}"（锚点）与 "{owner_id}:questions:{request_id}"
-    （问卷题目），见 change design.md D3/D1。两类记录共用 created_at 与
-    同一条 7 天过期清理路径。
+    （问卷题目），见 change design.md D3/D1。
+
+    两类记录共用 created_at 与同一条过期清理路径，过期天数随
+    SESSION_EXPIRE_DAYS（经 initialize 传入）。created_at 是过期起点：锚点
+    被 get 命中即刷新为当前时间，持续被引用的锚点不会因闲置到期。
 
     消息锚点:
     {
@@ -64,8 +69,19 @@ class MessageSessionStore(JsonStore):
     STORE_NAME = 'message_sessions'
     LOG_TAG = 'message-session-store'
 
-    # 过期时间（秒），默认 7 天
-    EXPIRE_SECONDS = 7 * 24 * 3600
+    # 过期时间（秒），默认 30 天，由 initialize(expire_seconds=...) 覆盖
+    _expire_seconds: int = 30 * 24 * 3600
+
+    @classmethod
+    def initialize(cls, data_dir: str,
+                   expire_seconds: Optional[int] = None) -> 'MessageSessionStore':
+        """初始化单例实例；expire_seconds 覆盖过期时间（秒）"""
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = cls(data_dir)
+            if expire_seconds is not None:
+                cls._instance._expire_seconds = expire_seconds
+            return cls._instance
 
     def save(self, message_id: str, session_id: str, project_dir: str,
              request_id: str = '', record_type: str = '') -> bool:
@@ -109,32 +125,54 @@ class MessageSessionStore(JsonStore):
                 return False
 
     def get(self, message_id: str) -> Optional[Dict[str, Any]]:
-        """获取映射关系
+        """获取映射关系，命中时顺带续期（刷新 created_at），其余字段原样保留
+
+        读取即续期：能读到一个锚点，说明它正在被用来路由（用户引用回复、
+        出站时回复某条消息），持续被依赖的锚点（如话题根）才不会因闲置
+        到期。只改 created_at——save 是整条替换，会洗掉微信锚点的
+        request_id / type。查询与续期在同一把锁内，只读一次盘。
 
         Args:
             message_id: 消息锚点 key（与 save 传入的同一个不透明 key）
 
         Returns:
-            映射信息字典，不存在或已过期返回 None
+            映射信息字典（续期落盘失败时照常返回，原到期时间继续生效）；
+            不存在或已过期返回 None
         """
         with self._file_lock:
             try:
                 data = self._load()
+                now_ts = time.time()
                 item = data.get(message_id)
                 if not item:
                     return None
 
                 # 检查过期
-                if time.time() - item.get('created_at', 0) > self.EXPIRE_SECONDS:
+                if now_ts - item.get('created_at', 0) > self._expire_seconds:
                     logger.info(f"[message-session-store] Mapping expired: {message_id}")
                     del data[message_id]
                     self._save(data)
                     return None
-
-                return item
             except Exception as e:
+                # 不记 key：非法 key 可达请求体上限，在锁内格式化会阻塞读写
                 logger.error(f"[message-session-store] Failed to get mapping: {e}")
                 return None
+            now = int(now_ts)
+            # 同秒去抖：用户连发消息时逐条落盘整表没必要，过期按天判断、
+            # 秒级精度本就过剩
+            if item.get('created_at', 0) >= now:
+                return item
+            # 续期尽力而为：落盘失败或抛异常都不影响本次命中
+            item['created_at'] = now
+            try:
+                error = None if self._save(data) else 'write failed'
+            except Exception as e:
+                error = f'{type(e).__name__}: {e}'
+            if error:
+                logger.error(f"[message-session-store] Failed to touch mapping "
+                             f"{message_id} (session={item.get('session_id', '')}, "
+                             f"request={item.get('request_id', '')}): {error}")
+            return item
 
     def save_batch(self, keys: List[str], session_id: str,
                    project_dir: str, request_id: str = '',
@@ -218,7 +256,7 @@ class MessageSessionStore(JsonStore):
                     return None
 
                 # 检查过期
-                if time.time() - item.get('created_at', 0) > self.EXPIRE_SECONDS:
+                if time.time() - item.get('created_at', 0) > self._expire_seconds:
                     logger.info(f"[message-session-store] Questions expired: {questions_key}")
                     del data[questions_key]
                     self._save(data)
@@ -241,7 +279,7 @@ class MessageSessionStore(JsonStore):
                 now = time.time()
                 expired = [
                     k for k, v in data.items()
-                    if now - v.get('created_at', 0) > self.EXPIRE_SECONDS
+                    if now - v.get('created_at', 0) > self._expire_seconds
                 ]
                 for k in expired:
                     del data[k]

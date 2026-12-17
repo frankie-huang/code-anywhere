@@ -22,7 +22,7 @@ import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPT = os.path.join(ROOT, 'src', 'start-server.sh')
+SCRIPT = os.path.join(ROOT, 'src', 'setup', 'start-server.sh')
 FAKE_MAIN = os.path.join(ROOT, 'src', 'server', 'main.py')
 LINUX_PROC = os.path.isdir('/proc/self')
 
@@ -117,7 +117,7 @@ class TestIsRunning(unittest.TestCase):
         stdout = result.stdout.decode('utf-8', 'replace')
         stderr = result.stderr.decode('utf-8', 'replace')
         # is_running 自身不得有输出：stdout 只允许 stub 的 CLEARED 行和末尾的 RC 行
-        # （state 子命令的输出被 setup_init.py 当 JSON 读），stderr 除 ps 垫片留痕外为空
+        # （state 子命令的输出被 setup_common.py 当 JSON 读），stderr 除 ps 垫片留痕外为空
         self.assertRegex(stdout, r'^(CLEARED\n)?RC=\d+\n\Z')
         self.assertEqual(stderr.replace('PS_CALLED\n', ''), '')
         return stdout.startswith('RC=0'), 'CLEARED' in stdout, 'PS_CALLED' in stderr
@@ -223,6 +223,44 @@ class TestIsRunning(unittest.TestCase):
         # 主进程 pid 判运行中、不清状态、不咨询 ps；线程 TID 判未运行并清状态
         self.assertEqual(self._is_running(proc.pid), (True, False, False))
         self._assert_not_running(tid)
+
+
+class TestStartServicePortFallback(unittest.TestCase):
+    """已在运行的进程做就绪检测时端口从哪来：state 记录优先，缺失时回退配置
+
+    state 缺失只见于旧版 PID 文件迁移场景（server.state 还没写、只有 server.pid）。
+    show_status / stop_service 都有 get_config 回退，这里补同款。
+    """
+
+    def _ready_port(self, state_port, configured_port):
+        """跑 start_service 的 is_running 分支，返回 _http_ready 收到的端口
+
+        get_pid 恒返回 1（不关心具体 pid），is_running 恒真；只走到就绪判定就 return
+        """
+        code = ('\n'.join(_extract_function(SCRIPT, name) for name in ('start_service',)) + '\n'
+                'is_running() { return 0; }\n'
+                'get_pid() { printf 1; }\n'
+                '_state_read() { printf \'%s\' "$STATE_PORT"; }\n'
+                'get_config() { printf \'%s\' "$CONFIGURED_PORT"; }\n'
+                '_http_ready() { printf \'PORT=%s\\n\' "$2"; return 0; }\n'
+                'start_service\n')
+        env = dict(os.environ, STATE_PORT=state_port, CONFIGURED_PORT=configured_port,
+                   LOG_DIR='/nonexistent', RUNTIME_DIR='/nonexistent', PROJECT_ROOT=ROOT)
+        result = subprocess.run(['/bin/bash', '-s'], input=code.encode('utf-8'), env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(0, result.returncode, result.stderr.decode('utf-8', 'replace'))
+        return result.stdout.decode('utf-8', 'replace')
+
+    def test_state_port_wins_when_present(self):
+        out = self._ready_port(state_port='18001', configured_port='18002')
+        self.assertIn('already running', out)
+        self.assertIn('PORT=18001', out)
+
+    def test_falls_back_to_configured_port(self):
+        """state 没有 port（旧版 PID 文件）：用 .env 配置的端口做就绪探测"""
+        out = self._ready_port(state_port='', configured_port='18002')
+        self.assertIn('already running', out)
+        self.assertIn('PORT=18002', out)
 
 
 if __name__ == '__main__':

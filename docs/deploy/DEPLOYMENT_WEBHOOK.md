@@ -28,7 +28,7 @@ Webhook 模式使用飞书群机器人的 Webhook URL 发送消息，是最简�
 |------|------|
 | **飞书应用** | 无需注册，使用机器人 Webhook |
 | **交互方式** | 按钮跳转浏览器页面 |
-| **配置复杂度** | 简单（仅需 Webhook URL） |
+| **配置复杂度** | 简单（需显式配 `FEISHU_SEND_MODE=webhook` + Webhook URL） |
 | **部署时间** | 约 2 分钟 |
 | **推荐场景** | 个人使用、快速体验 |
 
@@ -154,7 +154,7 @@ PERMISSION_SOCKET_PATH=/tmp/claude-permission.sock
 
 | 变量 | 必需 | 默认值 | 说明 |
 |------|:----:|:------:|------|
-| `FEISHU_SEND_MODE` | 否 | `webhook` | 发送模式 |
+| `FEISHU_SEND_MODE` | **是** | 无（模板预置 `openapi`） | 发送模式（Webhook 部署须显式配 `webhook`） |
 | `FEISHU_WEBHOOK_URL` | **是** | - | 飞书机器人 Webhook URL |
 | `CALLBACK_SERVER_URL` | 否 | `http://localhost:8080` | 回调服务外部访问地址 |
 | `CALLBACK_SERVER_PORT` | 否 | `8080` | 回调服务监听端口 |
@@ -208,7 +208,7 @@ CALLBACK_SERVER_URL=http://your-server:8080  # 内网穿透时填公网地址
 ### 4. 启动回调服务
 
 ```bash
-./src/start-server.sh
+./setup.sh start
 ```
 
 ### 5. 启动 Agent

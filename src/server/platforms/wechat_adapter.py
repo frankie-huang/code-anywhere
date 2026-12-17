@@ -569,9 +569,9 @@ class WeChatAdapter(IMAdapter):
         ref_msg_id = self._extract_ref_msg_id(raw)
         if ref_msg_id:
             event.parent_id = ref_msg_id
-            store = MessageSessionStore.get_instance()
-            if store:
-                record = store.get(f'{owner_id}:{ref_msg_id}')
+            msg_store = MessageSessionStore.get_instance()
+            if msg_store:
+                record = msg_store.get(f'{owner_id}:{ref_msg_id}')
                 if not record:
                     event.match_status = 'none'
                 if record:

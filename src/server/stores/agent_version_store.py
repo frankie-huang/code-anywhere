@@ -44,13 +44,22 @@ class AgentVersionStore(JsonStore):
     # 处理（触发重新探测），兜底定期探测失效导致版本永旧的场景
     MAX_AGE_SECONDS = 7200
 
+    # 探测输出的边界标记：echo 在 CLI 命令之前，标记之后的输出才是
+    # CLI 自己的（之前的是用户 rc 的初始化输出）。标记之后仍可能混入
+    # 钩子输出（bash DEBUG trap / zsh preexec 在每条命令前触发），其中
+    # 含 x.y.z 时仍会误判，属已知边界（根治需改探测取值方式，代价不成比例）
+    PROBE_MARK = '__CA_VERSION_PROBE__'
+
     @staticmethod
     def parse_version(version_output: str) -> Optional[Tuple[int, ...]]:
         """解析 `<cmd> --version` 输出中的版本号
 
         各 agent 输出形态不同（claude: "2.1.268 (Claude Code)"、
-        codex: "codex-cli 0.163.0"），扫描各 token 取第一个
-        x.y.z 三段纯数字形态转为元组。
+        codex: "codex-cli 0.163.0"），取第一个 x.y.z 三段数字转为元组。
+
+        输入是探测标记截取后的 CLI 输出（见 PROBE_MARK）：rc 初始化
+        噪声已被隔离，首个命中即版本行；rc 的 EXIT trap / 包装函数收尾
+        即便在版本行之后再打含版本号的内容，也不会被取到。
 
         Returns:
             三段数字版本元组，无匹配返回 None
@@ -123,7 +132,8 @@ class AgentVersionStore(JsonStore):
             # start_new_session 遵循 build_shell_cmd 调用约定（见其 docstring）：
             # -ic shell 抢占前台进程组后 exec 替换无归还时机
             probe = subprocess.run(
-                build_shell_cmd(self._user_shell(), f'{command_key} --version'),
+                build_shell_cmd(self._user_shell(),
+                                f'echo {self.PROBE_MARK}; {command_key} --version'),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 universal_newlines=True, timeout=15, start_new_session=True)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -131,10 +141,15 @@ class AgentVersionStore(JsonStore):
                            self.LOG_TAG, command_key, exc)
             return None
 
-        version = self.parse_version(probe.stdout) if probe.returncode == 0 else None
+        # 只解析标记之后的输出（rc 初始化噪声被显式隔离）；标记缺失
+        # （如 rc 拦截了 echo）时用全输出，退化为修复前行为
+        cli_output = probe.stdout
+        if self.PROBE_MARK in probe.stdout:
+            cli_output = probe.stdout.split(self.PROBE_MARK, 1)[1]
+        version = self.parse_version(cli_output) if probe.returncode == 0 else None
         if version is None:
             logger.warning("[%s] 版本解析失败（%s），returncode=%d, stdout=%r",
-                           self.LOG_TAG, command_key, probe.returncode, probe.stdout[:100])
+                           self.LOG_TAG, command_key, probe.returncode, cli_output[:100])
             return None
 
         self.set_version(command_key, version)

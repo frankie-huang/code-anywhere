@@ -29,7 +29,7 @@ _extract_answers_from_form_value 零改动，answer 语义单点维护。
   questions，缺失键最终产出空串答案，与飞书表单未选行为一致）
 
 题目元数据经 /gw/wechat/send 上送、按 "{owner_id}:questions:{request_id}"
-持久化（7 天过期与锚点一致），见 MessageSessionStore.save_questions。
+持久化（过期天数与锚点一致），见 MessageSessionStore.save_questions。
 """
 
 import logging
@@ -67,11 +67,11 @@ def handle_answer(event: IMEvent, binding: Dict[str, Any]) -> None:
     由 event.py 按 anchor_type == 'ask_question' 分流进入；questions
     过期/丢失时按残留契约提示重发。
     """
-    store = MessageSessionStore.get_instance()
-    questions = store.get_questions(
-        f'{event.sender_open_id}:questions:{event.request_id}') if store else None
+    msg_store = MessageSessionStore.get_instance()
+    questions = msg_store.get_questions(
+        f'{event.sender_open_id}:questions:{event.request_id}') if msg_store else None
     if not questions:
-        # 题目元数据过期/丢失（问卷超 7 天或落盘失败残留）：无法映射
+        # 题目元数据过期/丢失（问卷已过期或落盘失败残留）：无法映射
         reply_text('问卷已过期或不可用。请让 Agent 重新发起提问。', event.sender_open_id)
         return
 

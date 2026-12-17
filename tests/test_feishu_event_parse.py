@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(ROOT, 'src', 'server'))
 sys.path.insert(0, os.path.join(ROOT, 'src', 'shared'))
 
 from services.command_core import parse_command_name  # noqa: E402
+from handlers.feishu import handle_feishu_request  # noqa: E402
 from handlers.feishu.content import (build_mention_resolution,  # noqa: E402
                                      extract_message_text)
 from platforms.feishu_adapter import FeishuAdapter  # noqa: E402
@@ -678,6 +679,44 @@ class TestEventSampleShape(unittest.TestCase):
         self.assertIn('open_id', event['operator'])
         self.assertIn('value', event['action'])
         self.assertIn('open_message_id', event['context'])
+
+
+class TestEntryMalformedHeader(unittest.TestCase):
+    """入口 handle_feishu_request 对伪造报文的类型收口（parse_event 不打桩）
+
+    parse_event 已把非字典 header 置空，入口自己读 header 的两处——未处理事件
+    的兜底日志、_verify_token 取 token——同样要按空处理：伪造报文被拒绝，
+    不抛 AttributeError / TypeError
+    """
+
+    # header 非字典的四种形态，以及 header 是字典但 token 非字符串的两种
+    MALFORMED_HEADERS = ('str', None, ['x'], 42, {'token': ['x']}, {'token': 1})
+
+    def setUp(self):
+        # 入口经全局工厂取 adapter；固定为真实 FeishuAdapter（保留其 parse_event），
+        # 否则在 IM_PLATFORM=wechat 的环境下这些用例会全部走微信解析器、空转通过
+        patcher = mock.patch('handlers.feishu.get_im_adapter', return_value=FeishuAdapter())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_long_connection_mode_reports_unhandled(self):
+        """长连接模式跳过 token 校验：走到兜底日志，返回未处理"""
+        for header in self.MALFORMED_HEADERS:
+            with self.subTest(header=header):
+                result = handle_feishu_request({'header': header, 'event': {}},
+                                               skip_token_validation=True)
+                self.assertEqual(result, (False, {}))
+
+    def test_http_mode_rejects_invalid_token(self):
+        """HTTP 回调模式（配了 verification token）：取不到合法 token 按鉴权失败拒绝"""
+        # 配置值取 '1'：实现若把数字 token 1 错转成字符串 '1'，会误通过校验
+        with mock.patch('config.FEISHU_VERIFICATION_TOKEN', '1'):
+            for header in self.MALFORMED_HEADERS:
+                with self.subTest(header=header):
+                    result = handle_feishu_request({'header': header, 'event': {}},
+                                                   skip_token_validation=False)
+                    self.assertEqual(result, (False, {'success': False,
+                                                      'error': 'Invalid verification token'}))
 
 
 if __name__ == '__main__':
